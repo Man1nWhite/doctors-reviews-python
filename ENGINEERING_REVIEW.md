@@ -1,0 +1,389 @@
+# Engineering review & implementation roadmap
+
+**Repository:** `Man1nWhite/doctors-reviews-python`
+**Reviewed commit:** `5e77e8c` (`main`, 2026-12-03)
+**Scope:** `main.py`, `sentiment_service.py`, `collectors/*`, `app/*`, `rate_doctors.py`, `Dockerfile`, `docker-compose.yml`, `index.html`, `tests/*`
+**Method:** full read of the runtime code paths, every finding re-verified against the checked-out tree (exact file + symbol + behaviour below), plus one offline test run.
+
+This document is written so that an autonomous agent can implement each item without re-doing the analysis. Every task lists the location, the observed defect, the required change, and a verification command. Tasks are independent unless stated otherwise.
+
+---
+
+## Baseline (measured, not estimated)
+
+```bash
+python -m pytest -q --durations=10
+# 182 passed, 1 skipped in 43.55s
+```
+
+Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, because `CamoufoxClient._get_context()` ends with an unconditional `await asyncio.sleep(2)`. Roughly **24 s of the 43.5 s suite** is that one sleep (see P3.1). Keep this number in mind as the improvement target.
+
+---
+
+## Priority index
+
+| ID | Title | Severity | Files |
+|----|-------|----------|-------|
+| P0.1 | Proxy URL built by string concatenation → `:None` / broken IPv6 / scheme-less proxies | High (breaks proxying entirely) | `collectors/browser.py` |
+| P0.2 | `/api/v1/checkSentiment` returns HTTP 200 for errors and HTTP 500 on bad input | High | `main.py`, `sentiment_service.py` |
+| P0.3 | `/otzivi` appended after the query string | High (wrong URL sent upstream) | `main.py`, `collectors/prodoctorov.py` |
+| P0.4 | Browser timeout reported as `source_blocked` (503) instead of 504 | High (wrong status + poisons block cache) | `collectors/browser.py` |
+| P0.5 | Uncaught `lxml.etree.ParserError` on empty HTML | Medium | `collectors/sberzdorovie.py`, `collectors/prodoctorov.py` |
+| P0.6 | URL length limit not enforced in `validate_url_shape`; dead IP branch | Medium | `app/security.py`, `collectors/base.py` |
+| P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` |
+| P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` |
+| P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` |
+| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` |
+| P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` |
+| P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` |
+| P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request with unrendered placeholders | Low | `main.py`, `index.html` |
+| P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` |
+| P3.x | Test gaps + suite speedup | Medium | `tests/*` |
+| P4.x | Open debug doc, no CI/lint config | Low | repo root |
+
+---
+
+## P0 — Correctness and security
+
+### P0.1 — Fix proxy URL construction
+
+**Where:** `collectors/browser.py::_camoufox_proxy`
+
+**Observed:**
+```python
+result = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+```
+Verified failures (reproduced with `urlsplit`):
+
+| `HTTPS_PROXY` value | produced `server` | problem |
+|---|---|---|
+| `http://proxy.example` | `http://proxy.example:None` | invalid port |
+| `http://[::1]:8080` | `http://::1:8080` | `hostname` drops brackets → invalid URL |
+| `proxy.example:3128` | `proxy.example://None:None` | scheme-less form (common in env files) parses `proxy.example` as the scheme |
+
+**Spec:**
+- Build the host with brackets when it is IPv6: `host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname`.
+- Append `:{port}` only when `parsed.port is not None`.
+- Reject a proxy without a scheme or without a hostname: raise `BrowserUnavailableError("Invalid proxy URL")` (it already subclasses `SourceHTTPError` with `status_code = 503`).
+- Keep `unquote` on credentials (already correct with percent-encoded passwords).
+
+**Acceptance:** unit test in `tests/test_browser.py` covering `None`, `""`, `http://proxy.example`, `http://proxy.example:8080`, `http://user:p%40ss@proxy.example:8080`, `http://[::1]:8080`, and `proxy.example:3128` (raises).
+
+---
+
+### P0.2 — Fix error/status handling in `/api/v1/checkSentiment`
+
+**Where:** `main.py::sentiment_route` (lines ~215–235), `sentiment_service.py::check_batch_reviews_sentiment`, `check_review_sentiment`
+
+**Observed (each verified by reading the call path):**
+
+1. `if request.headers.get("content-length") and int(request.headers["content-length"]) > SENTIMENT_MAX_BODY_BYTES` → `ValueError` on `Content-Length: abc` → uncaught → **500**.
+2. `data = await request.json()`, then `data.get(...)` → `AttributeError` for `[]`, `"str"`, `null`, `123` → **500**. *Caveat verified by probe:* the AI-config check runs **before** payload validation, so when AI is not configured these bodies return `200 {"error": "sentiment_unavailable"}` and the crash is masked; with AI configured they are 500. The check order is itself part of the bug (see spec: validate the request before reporting server capability).
+3. `{"reviews": ["bad"]}` → `item.get(...)` in `check_batch_reviews_sentiment` → `AttributeError`, swallowed by `except Exception` → **200** `{"error": "Internal error during batch analysis"}`.
+4. `content_str = completion.choices[0].message.content` can be `None` → `if "```" in content_str` raises `TypeError`; `json.loads(...)` can return a list → `sentiment_map.get(...)` raises `AttributeError`. Both end up in the generic handler → **200**.
+5. `{"error": "sentiment_unavailable"}`, `{"error": "review_missing"}`, AI `RateLimitError`, AI `APIError`, `"AI response was not valid JSON"` are all returned with **200**.
+6. `check_review_sentiment` never raises (the batch function swallows everything), so the `except Exception → 500 sentiment_error` branch in `main.py` is dead code, and a failed single review returns `200 {"sentiment": "error"}`.
+
+**Spec:**
+- Parse `Content-Length` defensively: `try: declared = int(value) except (TypeError, ValueError): return 400 {"error": "invalid_content_length"}`; treat negatives the same way.
+- `if not isinstance(data, dict): return 400 {"error": "invalid_json"}`.
+- **Reorder** the handler: parse `Content-Length` → read/validate body against the size limit → validate JSON shape and batch schema → *then* check AI configuration. Client errors must not be masked by the `503 sentiment_unavailable` branch.
+- Validate batch items: every entry must be a dict; cap the batch (`MAX_SENTIMENT_BATCH`, default `100`, env-configurable) → `400 {"error": "invalid_batch"}`.
+- Status mapping — return error bodies with real status codes:
+
+  | condition | status | body |
+  |---|---|---|
+  | AI not configured | 503 | `{"error": "sentiment_unavailable"}` |
+  | neither `review` nor `reviews` | 400 | `{"error": "review_missing"}` |
+  | upstream `RateLimitError` | 429 | `{"error": "ai_rate_limited"}` |
+  | upstream `APIError` | 502 | `{"error": "ai_api_error"}` |
+  | AI returned non-JSON / non-dict JSON | 502 | `{"error": "ai_invalid_response"}` |
+
+  Do this by raising typed exceptions from `sentiment_service.py` (e.g. `SentimentUnavailable`, `SentimentUpstreamError(status_code)`) instead of returning error dicts, so `main.py` maps them in one place.
+- Guard the completion: non-empty `completion.choices`, `isinstance(content_str, str)`, `isinstance(sentiment_map, dict)`.
+- Normalise labels: anything not in `{"positive", "negative", "neutral"}` becomes `"unknown"`.
+- Keep `check_review_sentiment` raising on failure now that the errors are typed.
+
+**Acceptance:** `tests/test_sentiment.py` covers all six failure modes above plus the happy path; no path returns 200 with an `"error"` key.
+
+---
+
+### P0.3 — Append `/otzivi` to the path, not to the query string
+
+**Where:** `main.py::modify_url_for_platform`, `collectors/prodoctorov.py::ProdoctorovCollector.collect`
+
+**Observed:** both do `url.rstrip("/") + "/otzivi"`. For `https://prodoctorov.ru/moskva/vrach/123/?foo=bar` this yields `https://prodoctorov.ru/moskva/vrach/123/?foo=bar/otzivi` — the suffix lands inside the query and the upstream request is wrong. `rstrip("/")` on a URL ending in a query also corrupts trailing slashes in the query.
+
+**Spec:** single shared helper, e.g. `collectors/prodoctorov.py::with_all_reviews(url)`:
+```python
+parts = urlsplit(url)
+path = parts.path.rstrip("/")
+if not path.endswith("/otzivi"):
+    path += "/otzivi"
+return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+```
+Use it from both call sites (drop the duplicated logic in `main.py`).
+
+**Acceptance:** `modify_url_for_platform("https://prodoctorov.ru/moskva/vrach/123/?a=1", Platform.PRODOCTOROV, True) == "https://prodoctorov.ru/moskva/vrach/123/otzivi?a=1"`; idempotent when `/otzivi` is already present. Note the cache key is computed from the modified URL, so this also changes cache keys — that is expected and safe (values are TTL-cached).
+
+---
+
+### P0.4 — Timeout must be 504, not `source_blocked`
+
+**Where:** `collectors/browser.py::CamoufoxClient.collect`
+
+**Observed:** `async with asyncio.timeout(self.timeout):` wraps the whole body. On expiry the `TimeoutError` falls into `except Exception as error:` and, because `context_ready` is `True`, becomes `SourceBlockedError` (503, `code="source_blocked"`). Consequences:
+- the client is told the source blocked us when the page was simply slow;
+- `main.py::_collect_and_cache` writes it into `blocked_cache` for `BLOCKED_CACHE_TTL_SECONDS`, so a transient timeout suppresses retries.
+
+**Spec:** add `except TimeoutError as error: raise SourceHTTPError("Browser collection timed out", status_code=504) from error` **before** the generic handler (must be before `except Exception`, and note `asyncio.TimeoutError is TimeoutError` on 3.11+). The `finally` block already closes the page.
+
+**Acceptance:** test asserts `SourceHTTPError` with `status_code == 504` and `page.close` called once.
+
+---
+
+### P0.5 — Guard `lxml` parsing of empty content
+
+**Where:** `collectors/sberzdorovie.py::parse_sber_page`, `collectors/prodoctorov.py::parse_prodoctorov_page`
+
+**Observed:** both call `html.fromstring(content)` first. `html.fromstring("")` and `html.fromstring("   ")` raise `lxml.etree.ParserError`, which is not `EmptyResponseError`, so the collectors' `except EmptyResponseError` (browser fallback) does not trigger and the request ends as a generic `502 collection_error`. (`is_blocked_content` in `base.py` already handles `ParserError` correctly — that is the pattern to copy.)
+
+**Spec:**
+```python
+if not content or not content.strip():
+    raise EmptyResponseError("... page is empty")
+try:
+    document = html.fromstring(content)
+except (etree.ParserError, ValueError) as exc:
+    raise EmptyResponseError("... page is not valid HTML") from exc
+```
+Import `etree` where needed. Leave the `__NEXT_DATA__` / review-card checks as they are.
+
+**Acceptance:** `tests/test_collectors.py` — `""` and `"   "` raise `EmptyResponseError` for both parsers.
+
+---
+
+### P0.6 — One URL validator, with the length limit
+
+**Where:** `app/security.py::validate_url_shape`, `collectors/base.py::normalize_url`
+
+**Observed:**
+- `normalize_url` enforces `isinstance(url, str) and len(url) <= 2048`; `validate_url_shape` — the function actually used by the API (`main.py::modify_url_for_platform`) — does not, so multi-megabyte URLs reach logs, `cache_key`, and `httpx`.
+- The two functions duplicate the same rules with slightly different messages.
+- In both, the `ipaddress.ip_address(host)` branch is unreachable: the domain allowlist check immediately above only accepts `docdoc.ru` / `sberhealth.ru` / `prodoctorov.ru` (or subdomains), so an IP literal has already raised. The `validate_public_dns` call is what actually protects against DNS-rebinding.
+
+**Spec:**
+- Add the length/type check to `validate_url_shape` (message `"URL is missing or too long"`, `InvalidURLError`).
+- Make `normalize_url(url, platform)` delegate: `return validate_url_shape(url, platform)` — but `app/security.py` imports from `collectors.base`, so keep the dependency direction by moving the shared implementation into `collectors/base.py` and having `app.security.validate_url_shape` re-export it, **or** keep `normalize_url` as the implementation and make `app.security` a thin wrapper. Pick one; do not create a circular import (`tests/test_collectors.py` imports `normalize_url` and `collectors/browser.py` imports `validate_url_shape`).
+- Delete the dead IPv6/IP branch or replace it with a comment referencing `validate_public_dns`.
+
+**Acceptance:** `validate_url_shape("https://docdoc.ru/" + "a" * 3000, Platform.SBERZDOROVIE)` raises `InvalidURLError`; existing `test_normalize_url_whitelist` still passes.
+
+---
+
+### P0.7 — Rate limiter: LRU eviction, clock inside the lock
+
+**Where:** `app/limiter.py::FixedWindowRateLimiter`
+
+**Observed:**
+1. `_prune` evicts `next(iter(self._buckets))` — plain dict insertion order (FIFO). An attacker (or a NAT with many clients) that floods new keys forces eviction of **active, currently-limited** buckets; the evicted key's counter resets to 1, i.e. the limit is bypassed for exactly the client being throttled.
+2. `now = self.clock()` is read before `async with self._lock:`, so the timestamp can predate the state it is applied to.
+
+**Spec:**
+- `self._buckets: OrderedDict[str, tuple[float, int]] = OrderedDict()`.
+- Read `now` inside the lock.
+- On a hit, `self._buckets.move_to_end(key)`; prune expired entries first, then evict from the **front** (`popitem(last=False)`) only if still over `max_buckets`.
+- Keep the public `async def check(key) -> tuple[bool, float]` signature — `main.py` and `tests/test_security.py` depend on it.
+
+**Acceptance:** a test fills `max_buckets` with idle keys, rate-limits one key to its limit, floods new keys, then asserts the limited key is still denied.
+
+---
+
+### P0.8 — Make client-IP trust explicit behind a reverse proxy
+
+**Where:** `main.py::security_middleware` (`request.client.host`), `main.py::__main__` (`uvicorn.run`), `README.md` § "Nginx reverse proxy"
+
+**Observed:** the README documents Nginx on `127.0.0.1:9000`. `security_middleware` keys the limiter on `request.client.host`. Uvicorn's `proxy_headers` defaults to `True` with `forwarded_allow_ips="127.0.0.1"`, so the documented setup *happens* to work — but only because the default silently matches. As soon as Nginx (or a load balancer) is not on loopback — Docker network, separate host, Traefik, Caddy — `request.client.host` becomes the proxy address and **all clients share one rate-limit bucket** (and one auth-less identity). Nothing in the repo states this dependency.
+
+**Spec:**
+- Add `TRUSTED_PROXY_IPS = os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1")` and pass `proxy_headers=True, forwarded_allow_ips=TRUSTED_PROXY_IPS` explicitly to `uvicorn.run(...)`, so the behaviour is visible in code rather than inherited from a default.
+- Document in `README.md` + `.env.example`: when the proxy is not on loopback, set `TRUSTED_PROXY_IPS` to the proxy address; when there is no proxy, set it to `""` so `X-Forwarded-For` from clients is ignored (otherwise a direct client can spoof its IP and bypass the limit).
+- Note in the README that `X-Forwarded-For` must be set by the trusted proxy only (the example config already does `$proxy_add_x_forwarded_for`).
+
+**Acceptance:** test that with `forwarded_allow_ips=""` a client-supplied `X-Forwarded-For` does not change the limiter key; README describes the three deployment shapes (no proxy / loopback proxy / remote proxy).
+
+---
+
+## P1 — Reliability, performance, architecture
+
+### P1.1 — Stop re-resolving DNS for every subresource
+
+**Where:** `collectors/browser.py::CamoufoxClient._install_routes`
+
+**Observed:** `page.route("**/*", guard)` runs for every request, and for non-`media`/`font` resources it unconditionally awaits `self.url_validator(request.url)` → `validate_public_dns` → `socket.getaddrinfo` in the default executor. A typical page issues 50–150 subrequests; most share the same few hosts. Effects: serialised threadpool work, page-load latency, and a whole page load failing when an unrelated third-party tracker's DNS lookup raises `InvalidURLError` (non-navigation failures are *not* appended to `failures`, so the request is aborted silently — acceptable, but the DNS cost remains).
+
+**Spec (either is acceptable, both is better):**
+- Add a TTL cache (~60 s, keyed by `(host, port)`) around `validate_public_dns`, e.g. `app/security.py::cached_public_dns` — bound it (reuse `AsyncTTLCache`) so it cannot grow without limit.
+- Only run the validator for `request.resource_type in {"document", "script", "xhr", "fetch"}`; keep `validate_url_shape` (cheap, no DNS) for everything.
+
+**Acceptance:** a test with 20 subresources on one host asserts `socket.getaddrinfo` is called once; main-frame navigation still validates on every hop.
+
+### P1.2 — Launch options, startup delay, JS null-body guard
+
+**Where:** `collectors/browser.py`
+
+**Observed:**
+1. `args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]` are Chromium flags. Camoufox is Firefox; these are at best ignored, at worst passed through Firefox's arg parser. Remove them (the Dockerfile already provides `shm_size: 256mb`; sandboxing inside the container is the `appuser`/`init` setup, not these flags).
+2. `await asyncio.sleep(2)` after `__aenter__` is a fixed settle delay: it costs 2 s on cold start and ~24 s across the suite.
+3. `_BrowserRequests.get` runs `response.body.getReader()` with no null check — a 204/304 or a `HEAD`-like response throws a `TypeError` inside `page.evaluate`, surfacing as a generic collection error.
+4. `close_browser()` and a concurrent `collect_with_browser()` can each construct/close `CamoufoxClient` against the same `profile_dir` (module-global `_browser` is not guarded).
+5. `import sys` and the `EmptyResponseError` import are unused; `# endregion debug-point browser-navigation` is an orphan (no matching `# region`).
+
+**Spec:** remove the flags; make the delay configurable (`startup_delay: float = 2.0`, env-driven, `0` in tests); in the JS add `if (!response.body) return {status: response.status, content: ''};`; guard instantiate/close with a module-level `asyncio.Lock`; delete the unused imports and the orphan comment.
+
+**Acceptance:** suite runtime drops to ~20 s; existing `test_browser.py` cases pass unchanged; new test asserts a 204 response yields an empty `httpx.Response` instead of an error.
+
+### P1.3 — `AsyncOpenAI` lifecycle and single source of AI config
+
+**Where:** `sentiment_service.py` (module-level `client = AsyncOpenAI(..., max_retries=3)`), `main.py` (duplicate `AI_API_URL/KEY/MODEL` reads)
+
+**Observed:** no `timeout=` (SDK default is 10 minutes — longer than any client will wait, and it holds a request slot); the client is never closed on shutdown; the same three env vars are read in two modules with no single owner, so a warning/log about missing config can disagree between them.
+
+**Spec:**
+- `AsyncOpenAI(..., timeout=float(os.getenv("AI_TIMEOUT_SECONDS", "30")), max_retries=3)`.
+- Add `async def close_sentiment_client()` and `await` it in `main.py::lifespan`'s `finally:` next to `close_browser()`.
+- Expose `ai_configured() -> bool` from `sentiment_service.py` and use it in `main.py` instead of re-reading the env vars; keep the module-level `AI_*` names for backward compatibility with `check_access.py`/tests if they import them.
+
+**Acceptance:** test that `close_sentiment_client()` is idempotent and called on shutdown; `main.py` no longer reads `AI_API_KEY`.
+
+### P1.4 — Container/runtime hygiene
+
+**Where:** `docker-compose.yml`, `Dockerfile`, `main.py` logging setup
+
+**Observed:**
+1. `BROWSER_PROFILE_DIR=/tmp/doctors-reviews-browser` — ephemeral, wiped on `docker compose up --force-recreate`, while `./data:/app/data` is mounted and unused. Cookie/anti-bot state is lost, which is exactly what the profile exists for.
+2. `ports: ["9000:9000"]` binds on all interfaces; the service is documented for local/proxied deployment and has rate limiting but auth disabled by default.
+3. `CMD ["sh", "-c", "Xvfb :99 ... & sleep 1; exec python main.py"]` starts Xvfb even when `BROWSER_HEADLESS=true` (the compose default), and the `sleep 1` adds a second to every start. `init: true` in compose reaps the Xvfb child; a bare `docker run` without `--init` leaves it reparented to PID 1.
+4. `logging.basicConfig(..., handlers=[StreamHandler(), FileHandler("app.log")])` runs at **import** time: unbounded growth in the container, and `app.log` is created in the CWD during `pytest`.
+
+**Spec:**
+- `BROWSER_PROFILE_DIR=/app/data/browser` and keep the `./data:/app/data` mount (document that cookies now persist).
+- `ports: ["${BIND_HOST:-127.0.0.1}:9000:9000"]`.
+- Move the Xvfb start into a small entrypoint script (or `sh -c` conditional) that only runs when `BROWSER_HEADLESS=false`/`virtual`, drops `sleep 1`.
+- Log to stdout/stderr by default; file logging opt-in via `LOG_FILE` using `RotatingFileHandler(maxBytes=..., backupCount=...)`.
+
+**Acceptance:** `docker compose config` shows the loopback binding; container with `BROWSER_HEADLESS=true` has no Xvfb process; `pytest` no longer creates `app.log` in the repo root.
+
+### P1.5 — Dead code, misleading metric, `index.html` handling
+
+**Where:** `main.py`, `index.html`
+
+**Observed:**
+- `_int_env` is defined and never called; `import sys` unused.
+- `metrics = {..., "fallbacks": 0}` is never incremented, and `get_metrics()` does `{**metrics, **browser_stats}` where `browser_stats["fallbacks"]` (incremented per `collect_with_browser` call) silently overwrites it. Two different meanings, one key.
+- `GET /` opens and parses `index.html` from disk on every request.
+- `index.html` ships literal `{{AI_API_URL}}`, `{{AI_MODEL}}`, `{{AI_API_KEY}}` placeholders that are never rendered — and should never be rendered server-side (secret leakage into HTML).
+
+**Spec:** delete `_int_env` and `import sys`; remove `metrics["fallbacks"]` and keep `browser_stats["fallbacks"]` (or rename it `browser_requests` if metric consumers allow) so only one definition exists; read `index.html` once at startup into `app.state.index_html` and serve that (404 → `500` at startup, not per request); delete the `{{AI_*}}` block from `index.html` and replace it with a note that AI settings come from the environment.
+
+---
+
+## P2 — Data pipeline (`rate_doctors.py`)
+
+### P2.1 — Prose contradicts computed scores
+
+**Where:** `rate_doctors.py::EXTRA_NOTES` (lines ~200–275), rendered into `output/comparison_extra.md`, `output/top3_detail.md`
+
+**Observed (verified against the committed output):**
+1. `output/comparison_extra.md` § "3. Авраменко Марина Владимировна — 4.2/10" has `Сумма 5/12 → 4.2/10`, while `EXTRA_NOTES["avramenko_marina"]["verdict"]` says `"Крепкая середина рейтинга (5.0/10)"`. The verdict reuses the *score of a different doctor* (Захарьян, 5.0/10, correctly labelled "9-е место (5.0/10)").
+2. `EXTRA_NOTES["anohina_liliya"]["risks"]` claims "критерий E ограничен 1 баллом", but the rendered breakdown shows **E=0** because all 3 reviews are `rating_assumed=true` (see the "из них условных без числовой оценки: 3" line).
+3. `render_detail` quotes reviews matching `REVIEW_FOCUS` without excluding `rating_assumed=True` entries, whereas `score_topic_reviews`/`count_topic_reviews` exclude them — so the quoted evidence can disagree with D/E.
+
+**Root cause:** hand-written Russian prose with numbers embedded in the string literals. Any input change silently invalidates it; nothing ties the numbers to the computation.
+
+**Spec:**
+- Replace the hardcoded score/rank fragments in `EXTRA_NOTES` with format placeholders (`{score_10:.1f}`, `{rank}`, `{total_doctors}`, `{breakdown}`) filled from the computed record; do the same for the "9-е место (5.0/10)" string in `zakharyan_elizaveta.verdict`.
+- Fix Авраменко's verdict to the real 4.2/10 and её position, and fix Анохина's risk note to state E=0 because all reviews lack a published numeric rating.
+- In the review-quoting path, filter/tag `rating_assumed=True` reviews and add a note when a quotation comes from an assumed-rating review.
+- Regenerate artefacts: `python rate_doctors.py --append-summary` (and whatever regenerates `top3_detail.md`), commit the regenerated files with the code change.
+
+**Acceptance:** a regression test (see P3.2) parses `output/comparison_extra.md` + `output/top3_detail.md`, extracts every `N.N/10` and `N/12` figure, and asserts they match `output/doctor_ratings.json`; running the script twice produces identical files (idempotence).
+
+---
+
+## P3 — Tests
+
+### P3.1 — Kill the 2 s sleep in tests
+
+The measured baseline is 43.5 s, of which ~24 s is `asyncio.sleep(2)`. With P1.2's `startup_delay` parameter, pass `startup_delay=0` in `tests/test_browser.py::make_browser`; otherwise monkeypatch `collectors.browser.asyncio.sleep` with an `AsyncMock`. Target: suite under ~20 s.
+
+### P3.2 — Missing coverage
+
+| Area | Cases to add |
+|---|---|
+| `tests/test_sentiment.py` | non-integer `Content-Length` → 400; non-dict JSON (`[]`, `null`, `"x"`) → 400; body over `SENTIMENT_MAX_BODY_BYTES` with and without `Content-Length` → 413; batch over `MAX_SENTIMENT_BATCH` → 400; missing AI config → 503; missing `review` → 400; `content is None` → 502; AI JSON is `["positive"]` → 502; `RateLimitError` → 429; `APIError` → 502; label outside the allowed set → `"unknown"` |
+| `tests/test_collect_reviews.py` | `fetch_reviews` retry on HTTP 429 honouring `Retry-After`, on 503, on `URLError`; no retry on HTTP 400; `collect()` end-to-end with mocked `fetch_reviews` + `sleep` |
+| `tests/test_browser.py` | `_camoufox_proxy` matrix (P0.1); `TimeoutError` → 504 (P0.4); null-body JS path (P1.2); two concurrent `collect_with_browser()` calls do not double-launch |
+| `tests/test_collectors.py` | empty/whitespace HTML → `EmptyResponseError` (P0.5); `/otzivi` with query string (P0.3); `parse_sber_page` with `page == "/404"` → 404 |
+| `tests/test_security.py` | URL > 2048 chars → `InvalidURLError` (P0.6); limiter LRU eviction (P0.7); `X-Forwarded-For` ignored when `forwarded_allow_ips=""` (P0.8) |
+| new `tests/test_rate_doctors.py` | prose/score consistency + idempotent regeneration (P2.1) |
+
+Note: `tests/docker_smoke.py` is not named `test_*` so pytest never runs it — either rename it or document it as a manual script.
+
+---
+
+## P4 — Documentation & developer experience
+
+### P4.1 — Close out `debug-browser-proxy.md`
+`debug-browser-proxy.md` is still marked `Status: [OPEN]` and reports `page.goto: <unknown error>` through an HTTP proxy for HTTPS targets; `.env.example` carries the cryptic "HTTPS_PROXY оставьте пустым, если HTTPS-прокси не работает" comment. P0.1 explains at least one class of these failures (broken proxy URL) — after fixing it, re-run `check_access.py` through the proxy, then either fix the remaining cause or archive the document with a conclusion. Document supported proxy schemes in the README (HTTP/HTTPS proxy with CONNECT, credentials in the URL; SOCKS only if verified with Camoufox).
+
+### P4.2 — CI and tooling
+- Add `pyproject.toml` with `[tool.ruff]` (lint + format, `target-version = "py311"`) and `[tool.pytest.ini_options]`, migrating `pytest.ini` (`norecursedirs = data`, `addopts = -p no:warnings`, `asyncio_mode` if needed by `pytest-asyncio 1.4`).
+- Add `.github/workflows/ci.yml`: `ruff check .`, `ruff format --check .`, `pytest -q` — the unit suite is fully offline (verified: no network needed), so no services are required.
+- Update the README for the P1.4 changes (`BROWSER_PROFILE_DIR=/app/data/browser`, `127.0.0.1:9000`, `TRUSTED_PROXY_IPS`), and add a short "Repository layout" section distinguishing the FastAPI service (`main.py`, `app/`, `collectors/`, `sentiment_service.py`) from the personal data pipeline (`collect_reviews.py`, `rate_doctors.py`, `doctu_export.py`, `yandex_export.py`, `output/`, `doctors.json`) — right now they share one root and one `requirements.txt`.
+
+---
+
+## Appendix A — Suggested execution order
+
+1. **Batch 1 (no behaviour overlap, all unit-testable):** P0.1, P0.3, P0.4, P0.5, P0.6, P0.7 — each touches a distinct module function; land tests in the same commit.
+2. **Batch 2:** P0.2 + P1.3 together (both restructure `sentiment_service.py` error handling), then P0.8.
+3. **Batch 3:** P1.2 → P3.1 (the `startup_delay` parameter is what makes the tests fast), then P1.1, P1.5.
+4. **Batch 4:** P1.4 (infra), P2.1 (data outputs must be regenerated, not hand-edited), P3.2 remaining gaps.
+5. **Batch 5:** P4.1, P4.2.
+
+Rules for every batch: `python -m pytest -q` must stay green (baseline 182 passed / 1 skipped), no network calls in tests, do not edit `output/*.md` by hand (regenerate), and keep `SourceHTTPError(status_code=...)` used for upstream status propagation so `main.py::_collect_and_cache` keeps mapping `CollectorError` → HTTP status unchanged.
+
+## Appendix B — Checked and found correct (do not "fix")
+
+- `app/cache.py::AsyncTTLCache` already implements LRU (`OrderedDict` + `move_to_end` on lookup, `popitem(last=False)`) with stale-serving; only the **rate limiter** has the FIFO problem.
+- `base.is_blocked_content` already catches `etree.ParserError`/`ValueError` and inspects visible text before deciding — the P0.5 gap is in the collectors' parsers, not here.
+- `HTTPClient.get` raising `SourceBlockedError` on 503 (instead of retrying) is intentional: it is the trigger for the browser fallback in both collectors.
+- A single `asyncio.Lock` serialising page use inside `CamoufoxClient` is intentional (see `test_parallel_requests_use_at_most_one_page`); `MAX_CONCURRENT_COLLECTIONS` therefore bounds *queued* collections, not simultaneous pages. If more throughput is needed, that is a design change (context pool), not a bug fix.
+- `main.py::_start_collection` has no `await` between the `get` and the registration of the task — the coalescing is race-free as written.
+- `.gitignore`/Docker isolation already keep `data/`, `screenshots/`, and `app.log` out of the image context; the only artefact problem is `app.log` appearing in the repo root during tests (P1.4).
+
+## Appendix C — Quick reproductions
+
+```bash
+# P0.1
+python -c "from collectors.browser import _camoufox_proxy as f; print(f('http://proxy.example'), f('http://[::1]:8080'))"
+# {'server': 'http://proxy.example:None'} {'server': 'http://::1:8080'}
+
+# P0.3
+python -c "import main; from collectors.base import Platform; print(main.modify_url_for_platform('https://prodoctorov.ru/moskva/vrach/123/?a=1', Platform.PRODOCTOROV, True))"
+# .../123/?a=1/otzivi
+
+# P0.5
+python -c "from collectors.prodoctorov import parse_prodoctorov_page; parse_prodoctorov_page('')"
+# lxml.etree.ParserError: Document is empty
+
+# P0.2 — probe with an ASGI transport, no server needed
+# (AI_* unset here, which is why the two body cases return 503-ish 200s instead of crashing)
+PYTHONPATH=. python /tmp/probe.py
+# list body            -> 200 {"error":"sentiment_unavailable"}   # with AI configured: 500 AttributeError
+# string body          -> 200 {"error":"sentiment_unavailable"}   # with AI configured: 500 AttributeError
+# null body            -> 200 {"error":"sentiment_unavailable"}   # with AI configured: 500 AttributeError
+# bad content-length   -> ValueError: invalid literal for int() with base 10: 'abc'  (500)
+```
+`/tmp/probe.py` is a ~25-line script: `httpx.ASGITransport(app=main.app)` + `AsyncClient`, with `app.state.rate_limiter` / `cache` / `blocked_cache` set by hand so the lifespan (and its network warmup) is skipped. Note `import main` creates `app.log` in the CWD — that is P1.4 item 4.
