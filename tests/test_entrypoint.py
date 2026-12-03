@@ -30,3 +30,10 @@ def test_xvfb_exits_early_is_reported(monkeypatch):
     with pytest.raises(RuntimeError, match="exited"):
         entrypoint.start_xvfb(timeout=1)
     process.terminate.assert_called_once()
+
+
+def test_dockerfile_has_separate_healthcheck_and_startup_command():
+    from pathlib import Path
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    assert "urllib.request.urlopen('http://127.0.0.1:9000/health')" in dockerfile
+    assert '\nCMD ["/app/venv/bin/python", "/app/docker/entrypoint.py"]' in dockerfile

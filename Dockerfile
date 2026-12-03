@@ -55,4 +55,6 @@ COPY --chown=appuser:appuser docker/entrypoint.py ./docker/entrypoint.py
 USER appuser
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD ["/app/venv/bin/python", "/app/docker/entrypoint.py"]
+    CMD ["/app/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health')"]
+
+CMD ["/app/venv/bin/python", "/app/docker/entrypoint.py"]
