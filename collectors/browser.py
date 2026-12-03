@@ -29,12 +29,22 @@ _browser_lock = asyncio.Lock()
 stats = {"fallbacks": 0, "browser_launches": 0}
 
 
+# Schemes Playwright/Camoufox can actually drive. Anything else (ftp, http+unix, …) reaches the
+# browser as an opaque "Page.goto: <unknown error>", which is exactly the debugging dead end this
+# allow-list exists to prevent.
+SUPPORTED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks"})
+
+
 def _camoufox_proxy(proxy: str | None) -> dict[str, str] | None:
     if not proxy:
         return None
     parsed = urlsplit(proxy)
     if not parsed.scheme or not parsed.hostname:
         raise BrowserUnavailableError("Proxy URL must include a scheme and a host, e.g. http://proxy.example:8080")
+    if parsed.scheme.lower() not in SUPPORTED_PROXY_SCHEMES:
+        raise BrowserUnavailableError(
+            f"Proxy URL scheme '{parsed.scheme}' is not supported; use http, https or socks5"
+        )
     try:
         port = parsed.port
     except ValueError as error:
@@ -46,7 +56,24 @@ def _camoufox_proxy(proxy: str | None) -> dict[str, str] | None:
         result["username"] = unquote(parsed.username)
     if parsed.password is not None:
         result["password"] = unquote(parsed.password)
+    if parsed.scheme.lower().startswith("socks") and (parsed.username or parsed.password):
+        # Firefox silently drops SOCKS credentials in some builds; the symptom is a 407/"unknown
+        # error" far away from the cause, so say it once at startup.
+        logger.warning("SOCKS proxy credentials may be ignored by the browser; prefer an HTTP proxy with CONNECT")
     return result
+
+
+def _proxy_label(proxy: str | None) -> str:
+    """`scheme://host:port` for logs — never credentials, `-` when no proxy is configured."""
+    if not proxy:
+        return "-"
+    try:
+        parsed = urlsplit(proxy)
+        host = parsed.hostname or "?"
+        port = parsed.port
+    except ValueError:
+        return "invalid"
+    return f"{parsed.scheme or 'http'}://{host}" + (f":{port}" if port else "")
 
 
 class BrowserUnavailableError(SourceHTTPError):
@@ -218,11 +245,12 @@ class CamoufoxClient:
                     except Exception as error:
                         await self._save_debug_snapshot(page, platform, "navigation-error")
                         logger.error(
-                            "Browser navigation failed platform=%s url=%s error_type=%s reason=%s",
+                            "Browser navigation failed platform=%s url=%s error_type=%s reason=%s proxy=%s",
                             platform.value,
                             url,
                             type(error).__name__,
                             " ".join(str(error).split()),
+                            _proxy_label(self.proxy),
                         )
                         logger.debug("Browser navigation traceback", exc_info=True)
                         raise BrowserNavigationError(f"Browser navigation failed: {' '.join(str(error).split())}") from error

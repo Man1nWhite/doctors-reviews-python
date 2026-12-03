@@ -186,7 +186,7 @@ HTTP_PROXY=http://user:password@proxy-host:proxy-port
 HTTPS_PROXY=http://user:password@proxy-host:proxy-port
 ```
 
-Страницы источников открываются по HTTPS, поэтому HTTP-запросы идут через `HTTPS_PROXY`; браузер использует `HTTPS_PROXY`, а если он не задан — `HTTP_PROXY`. Поддерживаются HTTP/HTTPS proxy URL и прокси с авторизацией. Не вставляйте пароль от прокси в публичные файлы.
+Страницы источников открываются по HTTPS, поэтому HTTP-запросы идут через `HTTPS_PROXY`; браузер использует `HTTPS_PROXY`, а если он не задан — `HTTP_PROXY`. Поддерживаются `http://`, `https://` и `socks5://` (в том числе с логином и паролем в URL); другая схема или кривой URL отклоняется на старте с понятной ошибкой `503 browser_unavailable`, а не «`Page.goto: unknown error`». SOCKS-прокси с авторизацией браузер может проигнорировать — для таких сетей используйте HTTP-прокси с CONNECT (например, локальный `cntlm` для NTLM). Не вставляйте пароль от прокси в публичные файлы.
 
 ### 4. Запустить API
 

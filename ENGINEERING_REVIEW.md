@@ -40,7 +40,7 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 | P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | **done** |
 | P3.1 | Suite spends ~44 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | **done** |
 | P3.2 | Missing coverage for the paths above | Medium | `tests/*` | open |
-| P4.1 | `debug-browser-proxy.md` still `[OPEN]` | Low | repo root, `README.md` | open |
+| P4.1 | `debug-browser-proxy.md` still `[OPEN]` | Low | repo root, `README.md` | **done** |
 | P4.2 | No CI, no lint config, README drift | Low | repo root | **done** (README drift under P1.4) |
 
 ### Progress
@@ -57,7 +57,9 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 
 **Batch 5 landed** (P2.1): every number in the Russian notes is now a placeholder filled from the calculation, the stale artefacts were regenerated, and a regression suite compares the rendered markdown with `doctor_ratings.json`.
 
-**Batch 6 landed** (P1.4): loopback-only publishing, a persistent browser profile on a named volume, a testable Python entrypoint that starts Xvfb only when a display is needed, and stdout logging with opt-in rotation. **17 of 18 items are done**; only P4.1 remains. Suite: **319 passed, 1 skipped in 1.7 s**.
+**Batch 6 landed** (P1.4): loopback-only publishing, a persistent browser profile on a named volume, a testable Python entrypoint that starts Xvfb only when a display is needed, and stdout logging with opt-in rotation.
+
+**Batch 7 landed** (P4.1): the open proxy debug document is now a closed decision record, the proxy scheme is validated before the browser starts, and navigation failures log the (credential-free) proxy endpoint. **All 18 items are done.** Suite: **334 passed, 1 skipped in 1.9 s**.
 
 ---
 
@@ -508,9 +510,9 @@ Scope: P0.8, the remaining P1.2 items, P1.5. Suite: **266 passed, 1 skipped in 1
 - `.github/workflows/ci.yml`: Python 3.13, `ruff check .`, then `pytest -q`. It installs only the packages the offline suite imports (`pytest`, `pytest-asyncio`, `httpx`, `fastapi`, `lxml`, `openai`, `python-dotenv`, `uvicorn`) instead of the full `requirements.txt`, so the job stays fast; the Docker smoke test remains manual by design.
 - Deliberately **not** enabling `ruff format --check`: the existing code is not ruff-formatted, and a repo-wide reformat would bury the substantive changes. Worth doing as its own commit later.
 
-### Still open in P4.1
+### P4.1 status after Batch 7
 
-`debug-browser-proxy.md` remains `Status: [OPEN]`. The fix most likely to explain its symptom (a malformed proxy URL) is P0.1, but confirming it needs a run behind a real HTTP proxy for an HTTPS target — something this environment cannot do. Recommendation: re-run `python check_access.py` through the proxy, then either close the document with the outcome or archive it under `docs/`.
+Closed. See the Batch 7 notes at the end of this file: the document is now a decision record, the proxy scheme is validated before the browser launches, and the navigation-failure log names the proxy endpoint, which removes the one question ("was a proxy even used?") that made the original incident hard to diagnose.
 
 ---
 
@@ -558,3 +560,45 @@ Scope: container/runtime hygiene. Verified **statically** — this environment h
 - `tests/test_deployment.py` (7): loopback publishing, persistent profile path, named volume (not a bind mount) and its declaration, `init: true`, entrypoint in the `CMD` with no `sleep 1`, no Chromium flags in the Dockerfile **or** in `collectors/browser.py`, and `docker/entrypoint.py` present in the `.dockerignore` allow-list.
 - `tests/test_app_surface.py` (+3): stdout-only logging by default, `RotatingFileHandler` with the configured sizes when `LOG_FILE` is set, blank `LOG_FILE` ignored, plus an end-to-end run of `docker/entrypoint.py` in headless mode.
 - The CI workflow installs `pyyaml` so the compose assertions run there too.
+
+---
+
+## Batch 7 implementation notes (P4.1)
+
+Scope: close `debug-browser-proxy.md` honestly and remove the class of failure behind it. Suite: **334 passed, 1 skipped in 1.9 s**.
+
+### Why "close with a conclusion" rather than "fix"
+
+The incident ended in `Page.goto: <unknown error>`, which is Playwright's message for a browser-side failure it
+cannot classify. The genuinely unfixable part is the operator's network: whether *their* proxy refuses `CONNECT`
+to HTTPS can only be tested from it. The fixable part is that every *unsupported* proxy configuration now fails
+where it can be explained, instead of inside `page.goto`:
+
+- **Scheme allow-list** — `collectors/browser.py` gains `SUPPORTED_PROXY_SCHEMES = {http, https, socks5, socks}`;
+  `_camoufox_proxy` raises `Proxy URL scheme 'ftp' is not supported; use http, https or socks5` (503
+  `browser_unavailable`) instead of handing the browser something it cannot drive.
+- **SOCKS credentials warning** — Firefox drops SOCKS auth in some builds, reproducing exactly the same opaque
+  error; one WARNING at launch names it.
+- **The proxy is in the failure log** — `_proxy_label()` renders `scheme://host:port` with credentials stripped,
+  appended to the existing single-line navigation ERROR. `proxy=-` proves no proxy reached the browser.
+- **The document itself** is rewritten as a decision record: what the original session proved (clean URLs,
+  incidental `LeakWarning`, verbose logging), the verdict per hypothesis, the code changes each hypothesis
+  produced, and a five-step checklist for recurrence (including NTLM via `cntlm`).
+- **Docs** — `.env.example` drops the cryptic "HTTPS_PROXY оставьте пустым, если HTTPS-прокси не работает" in
+  favour of the supported schemes; README documents `http/https/socks5`, credential handling, and the new
+  fail-fast behaviour next to the existing proxy instructions.
+
+### New tests (15)
+
+`tests/test_browser.py` (+15): unsupported schemes (`ftp`, `file`, `unix`, `http+unix`) rejected with the
+actionable message; `http`, `https`, `socks5` accepted; SOCKS-with-credentials warns; `_proxy_label` redacts
+credentials and survives an invalid port; and a navigation failure through a proxied client logs
+`proxy=http://proxy.example:8080` while the password never appears in the log.
+
+### Deployment note
+
+The CI workflow now runs on every push (`on: push`), not only on `main`: previously a feature branch had **no
+CI at all** until a pull request existed, which is why the first nine pushes produced zero runs. The job was
+reproduced locally in a clean venv with exactly the packages the workflow installs (`ruff`,
+`pytest`, `pytest-asyncio`, `httpx`, `fastapi`, `lxml`, `openai`, `python-dotenv`, `uvicorn`, `pyyaml`) —
+`ruff check .` clean, `pytest -q` → 334 passed.

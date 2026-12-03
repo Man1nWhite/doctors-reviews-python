@@ -1,8 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  push:            # every branch: a feature branch should not have to wait for a PR to be tested
   pull_request:
 
 concurrency:

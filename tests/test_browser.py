@@ -9,6 +9,7 @@ import pytest
 from collectors.base import CollectorResult, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError
 from collectors.browser import (
     BrowserNavigationError,
+    _proxy_label,
     BrowserUnavailableError,
     CamoufoxClient,
     _BrowserRequests,
@@ -575,3 +576,53 @@ async def test_close_and_collect_do_not_reuse_the_profile_dir_concurrently(make_
 
     assert result.title == "stub"
     assert constructor.call_count == 1
+
+
+@pytest.mark.parametrize("scheme", ["ftp", "file", "unix", "http+unix"])
+def test_unsupported_proxy_scheme_fails_fast(scheme):
+    """An unsupported scheme used to surface as an opaque 'Page.goto: <unknown error>'."""
+    with pytest.raises(BrowserUnavailableError, match="not supported; use http, https or socks5"):
+        _camoufox_proxy(f"{scheme}://proxy.example:8080")
+
+
+@pytest.mark.parametrize("url", ["http://proxy.example:8080", "https://proxy.example", "socks5://proxy.example:1080"])
+def test_supported_proxy_schemes_are_accepted(url):
+    assert _camoufox_proxy(url) == {"server": url}
+
+
+def test_socks_proxy_with_credentials_warns_once(caplog):
+    with caplog.at_level("WARNING", logger="collectors.browser"):
+        result = _camoufox_proxy("socks5://user:secret@proxy.example:1080")
+
+    assert result["username"] == "user"
+    assert "SOCKS proxy credentials may be ignored" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("proxy", "label"),
+    [
+        (None, "-"),
+        ("", "-"),
+        ("http://user:pass@proxy.example:8080", "http://proxy.example:8080"),
+        ("http://proxy.example", "http://proxy.example"),
+        ("socks5://[::1]:1080", "socks5://::1:1080"),
+        ("http://proxy.example:notaport", "invalid"),
+    ],
+)
+def test_proxy_label_never_leaks_credentials(proxy, label):
+    assert _proxy_label(proxy) == label
+
+
+@pytest.mark.asyncio
+async def test_navigation_failure_logs_the_proxy_endpoint(make_browser, caplog):
+    page = FakePage(sber_html())
+    page.goto = AsyncMock(side_effect=RuntimeError("Page.goto: unknown error"))
+    client, _, _, _ = make_browser(page, proxy="http://user:password@proxy.example:8080")
+
+    with caplog.at_level("INFO", logger="collectors.browser"):
+        with pytest.raises(BrowserNavigationError):
+            await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+
+    assert "proxy=http://proxy.example:8080" in caplog.text
+    assert "password" not in caplog.text
+    await client.close()
