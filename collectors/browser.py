@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse, urlsplit
 
 import httpx
 
-from app.security import validate_public_dns, validate_url_shape
+from app.security import validate_public_dns_cached, validate_url_shape
 from .base import CollectorError, CollectorResult, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError, is_blocked_content
 from .http_client import ResponseTooLargeError, URLValidator
 
@@ -71,7 +71,7 @@ class CamoufoxClient:
         headless: bool | str = False,
         timeout: float = 60,
         max_response_bytes: int = 5_000_000,
-        url_validator: URLValidator = validate_public_dns,
+        url_validator: URLValidator = validate_public_dns_cached,
         factory: BrowserFactory | None = None,
         proxy: str | None = None,
         save_screenshots: bool = False,

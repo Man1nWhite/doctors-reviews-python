@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from app.security import validate_public_dns
+from app.security import validate_public_dns_cached
 from .base import SourceHTTPError, SourceBlockedError, is_blocked_content
 
 URLValidator = Callable[[str], Awaitable[None]]
@@ -43,7 +43,7 @@ class HTTPClient:
         retries: int = 2,
         max_redirects: int = 10,
         client: httpx.AsyncClient | None = None,
-        url_validator: URLValidator = validate_public_dns,
+        url_validator: URLValidator = validate_public_dns_cached,
         proxy: str | None = None,
     ):
         self.allowed_domains = tuple(domain.lower().rstrip(".") for domain in allowed_domains)

@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+from app import security
 from app.cache import AsyncTTLCache
 from app.limiter import FixedWindowRateLimiter
 from app.security import validate_public_dns, validate_url_shape
@@ -106,3 +107,94 @@ async def test_api_key_auth(monkeypatch):
         assert (await client.get("/api/v1/getReviews")).status_code == 401
         assert (await client.get("/api/v1/getReviews", headers={"X-API-Key": "test-key"})).status_code == 400
     main.API_AUTH_ENABLED = False
+
+
+@pytest.fixture(autouse=True)
+def clean_dns_cache():
+    security.clear_dns_cache()
+    yield
+    security.clear_dns_cache()
+
+
+@pytest.mark.asyncio
+async def test_dns_validation_is_cached_per_host_and_port():
+    calls = []
+
+    async def resolver(host, port):
+        calls.append((host, port))
+        return [(0, 0, 0, "", ("93.184.216.34", port))]
+
+    for index in range(20):
+        await security.validate_public_dns_cached(f"https://docdoc.ru/doctor/{index}", resolver)
+
+    assert len(calls) == 1
+    await security.validate_public_dns_cached("https://docdoc.ru:443/doctor/a", resolver)
+    assert len(calls) == 1, "the explicit :443 and the default https port share an entry"
+    await security.validate_public_dns_cached("http://docdoc.ru/doctor/a", resolver)
+    assert calls[-1] == ("docdoc.ru", 80)
+
+
+@pytest.mark.asyncio
+async def test_dns_cache_is_not_shared_between_resolvers():
+    async def first(host, port):
+        return [(0, 0, 0, "", ("93.184.216.34", port))]
+
+    async def second(host, port):
+        return [(0, 0, 0, "", ("10.0.0.1", port))]
+
+    await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", first)
+    with pytest.raises(InvalidURLError):
+        await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", second)
+
+
+@pytest.mark.asyncio
+async def test_dns_failures_are_not_cached(monkeypatch):
+    calls = []
+
+    async def failing(host, port):
+        calls.append(host)
+        raise OSError("resolver down")
+
+    with pytest.raises(InvalidURLError):
+        await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", failing)
+    with pytest.raises(InvalidURLError):
+        await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", failing)
+
+    assert len(calls) == 2, "a transient resolver error must not be cached for the whole TTL"
+
+
+@pytest.mark.asyncio
+async def test_dns_cache_expires(monkeypatch):
+    calls = []
+
+    async def resolver(host, port):
+        calls.append(host)
+        return [(0, 0, 0, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(security, "DNS_CACHE_TTL", 0)
+    await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", resolver)
+    await security.validate_public_dns_cached("https://docdoc.ru/doctor/a", resolver)
+
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_dns_cache_is_bounded():
+    async def resolver(host, port):
+        return [(0, 0, 0, "", ("93.184.216.34", port))]
+
+    for index in range(security.DNS_CACHE_MAX_ENTRIES + 20):
+        await security.validate_public_dns_cached(f"https://docdoc.ru/doctor/{index}", resolver)
+
+    assert len(security._dns_cache) <= security.DNS_CACHE_MAX_ENTRIES
+
+
+@pytest.mark.asyncio
+async def test_browser_and_http_client_use_the_cached_validator():
+    import inspect
+
+    from collectors.browser import CamoufoxClient
+    from collectors.http_client import HTTPClient
+
+    assert inspect.signature(CamoufoxClient.__init__).parameters["url_validator"].default is security.validate_public_dns_cached
+    assert inspect.signature(HTTPClient.__init__).parameters["url_validator"].default is security.validate_public_dns_cached

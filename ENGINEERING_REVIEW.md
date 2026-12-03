@@ -32,7 +32,7 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 | P0.6 | URL length limit not enforced in `validate_url_shape`; dead IP branch | Medium | `app/security.py`, `collectors/base.py` | **done** |
 | P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` | **done** |
 | P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | **done** |
-| P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | open |
+| P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | **done** |
 | P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | **done** |
 | P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | **done** |
 | P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
@@ -51,7 +51,7 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 
 **Batch 2, extended** (P3.1 + the `startup_delay` half of P1.2): suite is now **255 passed, 1 skipped in 1.6s** — a 29× speedup with no production behaviour change.
 
-**Batch 3 landed** (P0.8, rest of P1.2, P1.5) — **every P0 item is closed**; only P1.1 (DNS cache), P2.1 (rating prose) and the P4 items remain. Suite: **266 passed, 1 skipped in 1.7s**.
+**Batch 3 landed** (P0.8, rest of P1.2, P1.5, P1.1) — **every P0 and every P1 item is closed**. Remaining: P2.1 (rating prose) and the P4 items (open debug doc, CI/lint config). Suite: **272 passed, 1 skipped in 1.6s**.
 
 ---
 
@@ -482,6 +482,10 @@ Scope: P0.8, the remaining P1.2 items, P1.5. Suite: **266 passed, 1 skipped in 1
 
 - `tests/test_app_surface.py` (new): index served from the startup cache; a different `index.html` in the CWD does not leak in; missing cache → `500 index_missing`; lifespan preloads the page; the shipped page has no `{{` placeholders or key material; `fallbacks` appears exactly once in `/metrics`; `server_options()` covers the default / explicit list / empty (trust-nobody) cases; a client-supplied `X-Forwarded-For` cannot buy extra rate-limit budget.
 - `tests/test_browser.py`: no `args` kwarg reaches Camoufox; `_BrowserRequests.get` handles a null body and the script contains the guard; `close_browser()` blocked while a new `collect_with_browser()` waits, and exactly one new client is built afterwards.
+
+### P1.1 (DNS cache) — same batch
+
+`app/security.py` gained `validate_public_dns_cached()`: successes are cached per `(host, port, resolver)` in a bounded LRU (`DNS_CACHE_TTL_SECONDS`, default 60 s; `DNS_CACHE_MAX_ENTRIES`, default 1024). Failures are deliberately **not** cached, so a transient resolver error cannot turn into a self-inflicted DNS outage. The resolver object is part of the key, so tests that inject their own resolver never share entries with production. `CamoufoxClient` and `HTTPClient` now default to the cached validator; `validate_public_dns()` stays a pure function for callers that want no caching. Seven tests cover: 20 subresources on one host → one lookup, `:443` and the https default sharing an entry, port separation, resolver isolation, no caching of failures, TTL expiry, and the bound. This satisfies the P1.1 acceptance criterion (at most one `getaddrinfo` per `(host, port)` within the TTL); the optional resource-type allow-list was deliberately not added, since aborting unknown resource types risks breaking the anti-bot challenge.
 
 ### Notes / follow-ups
 

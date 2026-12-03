@@ -100,6 +100,8 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | `CACHE_MAX_ENTRIES` | `256` | Размер каждого из кэшей |
 | `MAX_RESULT_REVIEWS` | `200` | Максимум отзывов в ответе |
 | `RATE_LIMIT`, `RATE_WINDOW_SECONDS` | `30`, `60` | Сколько запросов разрешено с одного IP и ключа за окно |
+| `DNS_CACHE_TTL_SECONDS` | `60` | Сколько секунд кэшировать успешную DNS-проверку адреса источника (защита от DNS rebinding) |
+| `DNS_CACHE_MAX_ENTRIES` | `1024` | Размер DNS-кэша |
 | `TRUSTED_PROXY_IPS` | `127.0.0.1` | Адреса доверенных прокси (через запятую); только от них принимается `X-Forwarded-For`. Пустое значение — не доверять никому |
 | `MAX_CONCURRENT_COLLECTIONS` | `10` | Сколько сборов выполняется одновременно |
 | `SENTIMENT_MAX_BODY_BYTES` | `1048576` | Максимальный размер тела запроса `checkSentiment` |
