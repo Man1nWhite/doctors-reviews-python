@@ -106,6 +106,7 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | `BROWSER_OS` | пусто | ОС в отпечатке браузера: `linux`, `windows`, `macos`; пусто — автоматический выбор. В компактном Docker-образе зафиксирован `linux` |
 | `BROWSER_PROFILE_DIR` | `data/browser` | Каталог профиля браузера с cookies |
 | `BROWSER_TIMEOUT_SECONDS` | `60` | Таймаут сбора через браузер |
+| `BROWSER_STARTUP_DELAY_SECONDS` | `2` | Пауза после запуска контекста, пока Camoufox доинициализирует сервисы; `0` отключает |
 | `STARTUP_WARMUP` | `true` | Проверить источники и прогреть браузер перед запуском API |
 | `HTTP_PROXY`, `HTTPS_PROXY` | пусто | Прокси для запросов к источникам и для браузера |
 | `TEST_URL`, `PRODOCTOROV_TEST_URL` | — | Тестовые страницы для `check_access.py` |

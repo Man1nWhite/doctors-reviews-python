@@ -16,7 +16,7 @@ python -m pytest -q --durations=10
 # 182 passed, 1 skipped in 43.55s
 ```
 
-Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, because `CamoufoxClient._get_context()` ends with an unconditional `await asyncio.sleep(2)`. Roughly **24 s of the 43.5 s suite** is that one sleep (see P3.1). Keep this number in mind as the improvement target.
+Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an unconditional `await asyncio.sleep(2)`; that sleep is hit once per browser context launch (~22 launches across the suite), so it accounted for **~44 of the 43.5 s** — see P3.1, which has since been fixed: the suite now runs in **1.6 s**.
 
 ---
 
@@ -33,12 +33,12 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 | P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` | **done** |
 | P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | open |
 | P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | open |
-| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | open |
+| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | partial (startup delay done) |
 | P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | **done** |
 | P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
 | P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | open |
 | P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | open |
-| P3.1 | Suite spends ~24 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | open |
+| P3.1 | Suite spends ~44 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | **done** |
 | P3.2 | Missing coverage for the paths above | Medium | `tests/*` | open |
 | P4.1 | `debug-browser-proxy.md` still `[OPEN]` | Low | repo root, `README.md` | open |
 | P4.2 | No CI, no lint config, README drift | Low | repo root | open |
@@ -48,6 +48,8 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 **Batch 1 landed** (P0.1, P0.3, P0.4, P0.5, P0.6, P0.7) — see the "Batch 1 implementation notes" section at the end of this document. Suite after Batch 1: **212 passed, 1 skipped in 45.6s**.
 
 **Batch 2 landed** (P0.2, P1.3) — **all P0 items except P0.8 are closed**. Suite after Batch 2: **250 passed, 1 skipped in 45.6s**.
+
+**Batch 2, extended** (P3.1 + the `startup_delay` half of P1.2): suite is now **255 passed, 1 skipped in 1.6s** — a 29× speedup with no production behaviour change.
 
 ---
 
@@ -447,6 +449,10 @@ Scope: P0.2 (sentiment route contract) and P1.3 (AI client lifecycle), landed to
 
 - Route: invalid/negative/float/empty `Content-Length` → 400; oversized body with and without `Content-Length` → 413 (the no-header case uses a bare `Request` so the test controls framing exactly); non-object JSON (`[]`, `"text"`, `null`, `123`, `true`) → 400; five invalid `reviews` shapes → 400; oversized batch → 400; empty batch without AI config → 200; missing AI config → 503; five missing/invalid `review` shapes → 400 even when AI is unconfigured; each `SentimentError` subclass → its HTTP status on both the single and batch paths; unexpected exception → 500.
 - Service: invalid AI JSON, non-object AI JSON, `content=None`, empty `choices`, unknown/uppercase/null labels, missing config, `RateLimitError` → 429 class, `APIStatusError` → 502 class, idempotent close, and a lifespan test asserting both closers run.
+
+### P3.1 / P1.2 (startup delay) — same batch
+
+`CamoufoxClient` gained `startup_delay: float = 2.0` (clamped at 0, env `BROWSER_STARTUP_DELAY_SECONDS`), so the settle delay after a context launch is configurable instead of hardcoded `asyncio.sleep(2)`; `tests/test_browser.py::make_browser` passes `startup_delay=0`. Four tests cover the default, the clamp, that the delay is awaited before collecting, that `0` skips the sleep, and that the env var is honoured. The rest of P1.2 (Chromium flags on Firefox, the JS `response.body` null guard, the module-level launch/close lock, the orphan `# endregion` comment) is still open.
 
 ### Notes / follow-ups
 

@@ -66,6 +66,8 @@ def make_browser(tmp_path):
         factory = AsyncMock(return_value=manager)
         validator = options.pop("url_validator", AsyncMock())
         options.setdefault("proxy", "")
+        # The production default is 2 s of settle time; unit tests never need it.
+        options.setdefault("startup_delay", 0)
         client = CamoufoxClient(profile_dir=str(tmp_path / "profile"), factory=factory, url_validator=validator, **options)
         return client, context, manager, factory
     return make
@@ -450,3 +452,58 @@ async def test_page_mode_does_not_fetch_additional_reviews(make_browser):
     assert len(result.reviews) == 1
     page.evaluate.assert_not_called()
     await client.close()
+
+
+def test_startup_delay_defaults_to_two_seconds(make_browser):
+    client, _, _, _ = make_browser(startup_delay=2.0)
+    assert client.startup_delay == 2.0
+
+
+def test_startup_delay_is_configurable_and_never_negative(make_browser):
+    client, _, _, _ = make_browser(startup_delay=-5)
+    assert client.startup_delay == 0.0
+
+
+@pytest.mark.asyncio
+async def test_startup_delay_is_awaited_before_collecting(make_browser, monkeypatch):
+    calls = []
+
+    async def fake_sleep(seconds):
+        calls.append(seconds)
+
+    monkeypatch.setattr("collectors.browser.asyncio.sleep", fake_sleep)
+    client, _, _, _ = make_browser(FakePage(sber_html()), startup_delay=1.5)
+    await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+
+    assert calls == [1.5]
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_startup_delay_skips_the_sleep(make_browser, monkeypatch):
+    calls = []
+
+    async def fake_sleep(seconds):
+        calls.append(seconds)
+
+    monkeypatch.setattr("collectors.browser.asyncio.sleep", fake_sleep)
+    client, _, _, _ = make_browser(FakePage(sber_html()))
+    await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+
+    assert calls == []
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_delay_is_read_from_the_environment(make_browser, monkeypatch):
+    monkeypatch.setenv("BROWSER_STARTUP_DELAY_SECONDS", "0.25")
+    client, _, _, _ = make_browser(FakePage(sber_html()))
+    constructor = Mock(return_value=client)
+    monkeypatch.setattr("collectors.browser.CamoufoxClient", constructor)
+
+    try:
+        await collect_with_browser(SBER_URL, Platform.SBERZDOROVIE)
+    finally:
+        monkeypatch.setattr("collectors.browser._browser", None)
+
+    assert constructor.call_args.kwargs["startup_delay"] == 0.25

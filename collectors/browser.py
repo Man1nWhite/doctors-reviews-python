@@ -73,6 +73,7 @@ class CamoufoxClient:
         proxy: str | None = None,
         save_screenshots: bool = False,
         fingerprint_os: str | None = None,
+        startup_delay: float = 2.0,
     ):
         if fingerprint_os not in {None, "linux", "windows", "macos"}:
             raise BrowserUnavailableError("BROWSER_OS must be linux, windows, macos or empty")
@@ -80,6 +81,7 @@ class CamoufoxClient:
         self.fingerprint_os = fingerprint_os
         self.headless = headless
         self.save_screenshots = save_screenshots
+        self.startup_delay = max(0.0, startup_delay)
         self.timeout = timeout
         self.max_response_bytes = max_response_bytes
         self.url_validator = url_validator
@@ -127,7 +129,9 @@ class CamoufoxClient:
             self._context = await self._manager.__aenter__()
             self._context_closed = False
             self._context.on("close", self._on_context_closed)
-            await asyncio.sleep(2)
+            # Camoufox finishes wiring its fingerprint/services just after the context is yielded.
+            if self.startup_delay:
+                await asyncio.sleep(self.startup_delay)
             stats["browser_launches"] += 1
             logger.info("Camoufox started headless=%s", self.headless)
             return self._context
@@ -337,6 +341,7 @@ async def collect_with_browser(url: str, platform: Platform, all_reviews: bool =
             timeout=float(os.getenv("BROWSER_TIMEOUT_SECONDS", "60")),
             save_screenshots=os.getenv("SAVE_SCREENSHOTS", "false").lower() == "true",
             fingerprint_os=os.getenv("BROWSER_OS", "").strip().lower() or None,
+            startup_delay=float(os.getenv("BROWSER_STARTUP_DELAY_SECONDS", "2")),
         )
     stats["fallbacks"] += 1
     return await _browser.collect(url, platform, all_reviews)
