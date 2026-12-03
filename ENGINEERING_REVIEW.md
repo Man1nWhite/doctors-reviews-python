@@ -31,12 +31,12 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 | P0.5 | Uncaught `lxml.etree.ParserError` on empty HTML | Medium | `collectors/sberzdorovie.py`, `collectors/prodoctorov.py` | **done** |
 | P0.6 | URL length limit not enforced in `validate_url_shape`; dead IP branch | Medium | `app/security.py`, `collectors/base.py` | **done** |
 | P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` | **done** |
-| P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | open |
+| P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | **done** |
 | P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | open |
-| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | partial (startup delay done) |
+| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | **done** |
 | P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | **done** |
 | P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
-| P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | open |
+| P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | **done** |
 | P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | open |
 | P3.1 | Suite spends ~44 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | **done** |
 | P3.2 | Missing coverage for the paths above | Medium | `tests/*` | open |
@@ -50,6 +50,8 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 **Batch 2 landed** (P0.2, P1.3) — **all P0 items except P0.8 are closed**. Suite after Batch 2: **250 passed, 1 skipped in 45.6s**.
 
 **Batch 2, extended** (P3.1 + the `startup_delay` half of P1.2): suite is now **255 passed, 1 skipped in 1.6s** — a 29× speedup with no production behaviour change.
+
+**Batch 3 landed** (P0.8, rest of P1.2, P1.5) — **every P0 item is closed**; only P1.1 (DNS cache), P2.1 (rating prose) and the P4 items remain. Suite: **266 passed, 1 skipped in 1.7s**.
 
 ---
 
@@ -461,3 +463,27 @@ Scope: P0.2 (sentiment route contract) and P1.3 (AI client lifecycle), landed to
 - Response-shape change for clients: failures that used to be `200` now carry 4xx/5xx. Anyone parsing `resp.json()["error"]` from a 200 must switch to checking the status code — worth a line in the release notes.
 
 ---
+
+---
+
+## Batch 3 implementation notes
+
+Scope: P0.8, the remaining P1.2 items, P1.5. Suite: **266 passed, 1 skipped in 1.7 s**.
+
+### What changed
+
+| Task | Change |
+|---|---|
+| P0.8 | New `main.server_options()` (host/port/`proxy_headers=True`/`forwarded_allow_ips` from `TRUSTED_PROXY_IPS`, default `127.0.0.1`, read at call time) used by `__main__`; proxy trust is now visible in code instead of inherited from a uvicorn default. README gained a three-row deployment table (loopback Nginx / remote proxy / no proxy) and the env table row; `.env.example` lists the variable. Default behaviour is unchanged, so existing loopback-Nginx deployments keep working. |
+| P1.2 | Removed the Chromium-only `args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]` from the Firefox/Camoufox launch; added `if (!response.body) return {status: response.status, content: ''}` to the in-page fetch helper (204/304 responses no longer throw); added a module-level `_browser_lock` so `close_browser()` cannot overlap with a new `collect_with_browser()` on the same profile dir; deleted the orphan `# endregion debug-point browser-navigation` comment and factored singleton construction into `_build_browser()`. |
+| P1.5 | Deleted the unused `_int_env`; removed the dead `metrics["fallbacks"]` (the key now has exactly one definition — `browser.stats["fallbacks"]` — surfaced by `get_metrics`); `index.html` is read once during the lifespan via `_load_index_html()` (resolved relative to `main.py`, so the working directory no longer matters) and served from `app.state.index_html`, with an explicit `500 index_missing` if the file is absent; `/favicon.ico` likewise resolves next to `main.py`; the never-rendered `{{AI_API_*}}` block is gone from `index.html`, replaced by text naming the env vars only. |
+
+### New tests (11)
+
+- `tests/test_app_surface.py` (new): index served from the startup cache; a different `index.html` in the CWD does not leak in; missing cache → `500 index_missing`; lifespan preloads the page; the shipped page has no `{{` placeholders or key material; `fallbacks` appears exactly once in `/metrics`; `server_options()` covers the default / explicit list / empty (trust-nobody) cases; a client-supplied `X-Forwarded-For` cannot buy extra rate-limit budget.
+- `tests/test_browser.py`: no `args` kwarg reaches Camoufox; `_BrowserRequests.get` handles a null body and the script contains the guard; `close_browser()` blocked while a new `collect_with_browser()` waits, and exactly one new client is built afterwards.
+
+### Notes / follow-ups
+
+- `TRUSTED_PROXY_IPS=""` is the correct setting for a direct-exposed deployment but changes nothing in code — uvicorn receives an empty allow-list, so `X-Forwarded-For` is ignored. It is documented rather than auto-detected, because guessing would silently weaken the limiter.
+- `index.html` is looked up next to `main.py`; the Dockerfile already copies it there, so container behaviour is unchanged.
