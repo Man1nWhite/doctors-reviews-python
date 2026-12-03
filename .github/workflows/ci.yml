@@ -42,4 +42,7 @@ jobs:
             -e STARTUP_WARMUP=false -e BROWSER_HEADLESS=true \
             -p 127.0.0.1:19000:9000 doctors-reviews:ci
           trap 'docker logs doctors-reviews-smoke; docker rm -f doctors-reviews-smoke' EXIT
-          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:19000/health
+          if ! curl --noproxy '*' --fail --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:19000/health; then
+            docker logs doctors-reviews-smoke 2>&1 | tail -15 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
