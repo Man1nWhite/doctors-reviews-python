@@ -59,7 +59,9 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 
 **Batch 6 landed** (P1.4): loopback-only publishing, a persistent browser profile on a named volume, a testable Python entrypoint that starts Xvfb only when a display is needed, and stdout logging with opt-in rotation.
 
-**Batch 7 landed** (P4.1): the open proxy debug document is now a closed decision record, the proxy scheme is validated before the browser starts, and navigation failures log the (credential-free) proxy endpoint. **All 18 items are done.** Suite: **334 passed, 1 skipped in 1.9 s**.
+**Batch 7 landed** (P4.1): the open proxy debug document is now a closed decision record, the proxy scheme is validated before the browser starts, and navigation failures log the (credential-free) proxy endpoint. **All 18 items are done.**
+
+**Batch 8** (post-completion audit): three documentation gaps found by diffing the code against the docs — `REVIEWS_API_URL`, `DISPLAY` and the "Состав репозитория" section that P4.2 asked for but never landed. Fixed, and now enforced by `tests/test_docs.py`. Suite: **343 passed, 1 skipped in 2.0 s**.
 
 ---
 
@@ -602,3 +604,29 @@ CI at all** until a pull request existed, which is why the first nine pushes pro
 reproduced locally in a clean venv with exactly the packages the workflow installs (`ruff`,
 `pytest`, `pytest-asyncio`, `httpx`, `fastapi`, `lxml`, `openai`, `python-dotenv`, `uvicorn`, `pyyaml`) —
 `ruff check .` clean, `pytest -q` → 334 passed.
+
+---
+
+## Batch 8 — post-completion audit (docs vs. code)
+
+After the roadmap was complete I checked the docs against the code instead of trusting the "done" markers.
+Three gaps surfaced, one of them a claim in this very document:
+
+- **`REVIEWS_API_URL` was read but undocumented**, and `REVIEWS_API_KEY` appeared only inside a shell example.
+  They belong to the `collect_reviews.py` client, not to the server, which is exactly why they were missed:
+  the environment table described the service only. Both are now rows in the table and entries in
+  `.env.example`, labelled as client-side.
+- **`DISPLAY` was read by `docker/entrypoint.py` and documented nowhere.** It is an X11 variable rather than
+  application config, so it is documented next to `BROWSER_HEADLESS` (default `:99`, started by the entrypoint
+  when `BROWSER_HEADLESS=false`).
+- **The "Состав репозитория" section that P4.2 asked for was never written**, although P4.2 was marked done.
+  The repository layout mattered here because the FastAPI service and a personal data pipeline share one root,
+  one `requirements.txt` and one `.env`. Now added, and it states which files belong to which part.
+
+Rather than fix these by hand and wait for them to rot again, `tests/test_docs.py` (9 tests) now enforces the
+invariant: every `getenv("…")` name in the code appears in `README.md`; every `.env.example` key is read by the
+code (catching typos such as `HTPP_PROXY`) **and** documented; compose-only settings are documented; the layout
+section lists both halves of the repo; and the deployment files are referenced from the README.
+
+Also: `ruff` was added to `requirements-dev.txt`. `pyproject.toml` configures it and CI installs it, but a
+developer following the dev requirements got a `ruff: command not found` — configuration without the tool.

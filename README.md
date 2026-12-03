@@ -4,6 +4,15 @@
 
 Документация OpenAPI: https://doc-reviews.ak-vps.ru/docs
 
+### Состав репозитория
+
+В корне живут две независимые части, у них общий `requirements.txt` и один `.env`:
+
+- **FastAPI-сервис** — `main.py` (роуты, `/health`, `/metrics`, раздача UI), `app/` (кэш, лимитер, проверки URL/DNS), `collectors/` (HTTP- и браузерный сборщики, `Platform`), `sentiment_service.py` (клиент ИИ), `index.html`. Запускается через `uvicorn`/Docker.
+- **Пакетный конвейер данных** — `collect_reviews.py` (обход `doctors.json` и вызов API), `rate_doctors.py` (рейтинг и текстовые отчёты в `output/`), `doctu_export.py` и `yandex_export.py` (дополнительные слои отзывов), `check_access.py` (диагностика доступа к источникам). Запускается вручную, в контейнер не входит.
+
+`tests/` покрывает обе части и полностью офлайновый; `docker/` содержит только скрипты образа (`entrypoint.py`, `fetch_camoufox.py`), `Dockerfile` и `docker-compose.yml` — сборку и запуск сервиса.
+
 ### Роуты
 
     GET  /api/v1/getReviews?url=...&platform=...&all_reviews=... — получить отзывы
@@ -115,6 +124,8 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | `BROWSER_STARTUP_DELAY_SECONDS` | `2` | Пауза после запуска контекста, пока Camoufox доинициализирует сервисы; `0` отключает |
 | `STARTUP_WARMUP` | `true` | Проверить источники и прогреть браузер перед запуском API |
 | `HTTP_PROXY`, `HTTPS_PROXY` | пусто | Прокси для запросов к источникам и для браузера |
+| `DISPLAY` | `:99` | X-дисплей для режима `BROWSER_HEADLESS=false`; в Docker его поднимает `docker/entrypoint.py` |
+| `REVIEWS_API_URL`, `REVIEWS_API_KEY` | `http://127.0.0.1:9000`, пусто | Адрес и ключ API для клиента `collect_reviews.py` (не для сервера) |
 | `TEST_URL`, `PRODOCTOROV_TEST_URL` | — | Тестовые страницы для `check_access.py` |
 
 В Docker `BROWSER_HEADLESS`, `BROWSER_OS` и `BROWSER_PROFILE_DIR` задаются в `docker-compose.yml`. По умолчанию используются headless и Linux-профиль; профиль браузера лежит в `/app/data/browser`, поэтому cookies переживают пересоздание контейнера. Xvfb запускается только при `BROWSER_HEADLESS=false` — это делает `docker/entrypoint.py`, при `true` и `virtual` лишний X-сервер не стартует.
