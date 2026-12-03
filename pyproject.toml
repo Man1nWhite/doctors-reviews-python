@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doctors-reviews"
+version = "0.1.0"
+description = "FastAPI service that collects doctor reviews from docdoc.ru and prodoctorov.ru"
+requires-python = ">=3.11"
+dependencies = ["fastapi", "httpx", "lxml", "openai", "python-dotenv", "uvicorn"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 130
+extend-exclude = ["data", "output", "docker"]
+
+[tool.ruff.lint]
+# Start with the pyflakes + pycodestyle error groups: they catch real bugs (unused names,
+# undefined names, syntax-level mistakes) without forcing a whole-repo reformat.
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E402"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E731"]
+
+[tool.pytest.ini_options]
+norecursedirs = ["data", ".git"]
+addopts = "-p no:warnings"
+asyncio_mode = "strict"

@@ -41,7 +41,7 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 | P3.1 | Suite spends ~44 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | **done** |
 | P3.2 | Missing coverage for the paths above | Medium | `tests/*` | open |
 | P4.1 | `debug-browser-proxy.md` still `[OPEN]` | Low | repo root, `README.md` | open |
-| P4.2 | No CI, no lint config, README drift | Low | repo root | open |
+| P4.2 | No CI, no lint config, README drift | Low | repo root | **done** (README drift under P1.4) |
 
 ### Progress
 
@@ -51,7 +51,9 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 
 **Batch 2, extended** (P3.1 + the `startup_delay` half of P1.2): suite is now **255 passed, 1 skipped in 1.6s** — a 29× speedup with no production behaviour change.
 
-**Batch 3 landed** (P0.8, rest of P1.2, P1.5, P1.1) — **every P0 and every P1 item is closed**. Remaining: P2.1 (rating prose) and the P4 items (open debug doc, CI/lint config). Suite: **272 passed, 1 skipped in 1.6s**.
+**Batch 3 landed** (P0.8, rest of P1.2, P1.5, P1.1) — **every P0 and every P1 item is closed**. Suite: **272 passed, 1 skipped in 1.6s**.
+
+**Batch 4 started** (P4.2): `pyproject.toml` (ruff + pytest config, `pytest.ini` retired) and a GitHub Actions job that lints and runs the offline suite. Remaining: P2.1 (rating prose), P4.1 (open debug doc), and the P1.4 infra items that need a Docker run to verify.
 
 ---
 
@@ -491,3 +493,17 @@ Scope: P0.8, the remaining P1.2 items, P1.5. Suite: **266 passed, 1 skipped in 1
 
 - `TRUSTED_PROXY_IPS=""` is the correct setting for a direct-exposed deployment but changes nothing in code — uvicorn receives an empty allow-list, so `X-Forwarded-For` is ignored. It is documented rather than auto-detected, because guessing would silently weaken the limiter.
 - `index.html` is looked up next to `main.py`; the Dockerfile already copies it there, so container behaviour is unchanged.
+
+---
+
+## Batch 4 notes (in progress)
+
+### P4.2 — tooling and CI (done)
+
+- `pyproject.toml`: project metadata, `[tool.ruff]` (`target-version = "py311"`, `line-length = 130`, excludes `data`/`output`/`docker`) with `select = ["E4", "E7", "E9", "F"]` — pyflakes plus pycodestyle's error groups, i.e. undefined/unused names and syntax-level problems — and `[tool.pytest.ini_options]` carrying over `norecursedirs` and `addopts = "-p no:warnings"` from the retired `pytest.ini` (pytest prefers `pytest.ini` over `pyproject.toml`, so keeping both would have silently ignored the new file).
+- `.github/workflows/ci.yml`: Python 3.13, `ruff check .`, then `pytest -q`. It installs only the packages the offline suite imports (`pytest`, `pytest-asyncio`, `httpx`, `fastapi`, `lxml`, `openai`, `python-dotenv`, `uvicorn`) instead of the full `requirements.txt`, so the job stays fast; the Docker smoke test remains manual by design.
+- Deliberately **not** enabling `ruff format --check`: the existing code is not ruff-formatted, and a repo-wide reformat would bury the substantive changes. Worth doing as its own commit later.
+
+### Still open in P4.1
+
+`debug-browser-proxy.md` remains `Status: [OPEN]`. The fix most likely to explain its symptom (a malformed proxy URL) is P0.1, but confirming it needs a run behind a real HTTP proxy for an HTTPS target — something this environment cannot do. Recommendation: re-run `python check_access.py` through the proxy, then either close the document with the outcome or archive it under `docs/`.
