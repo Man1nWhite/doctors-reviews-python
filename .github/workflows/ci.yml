@@ -30,7 +30,7 @@ jobs:
           docker run --rm --init --shm-size=256m \
             -v "$PWD/tests/docker_smoke.py:/tmp/docker_smoke.py:ro" \
             doctors-reviews:ci python /tmp/docker_smoke.py
-      - name: Check server startup and persistent profile permissions
+      - name: Verify persistent profile permissions
         run: |
           mkdir -p /tmp/doctors-reviews-data
           chmod 777 /tmp/doctors-reviews-data
@@ -38,11 +38,16 @@ jobs:
             -v /tmp/doctors-reviews-data:/app/data doctors-reviews:ci \
             -c "from pathlib import Path; p=Path('/app/data/browser'); p.mkdir(); (p/'probe').write_text('ok')"
           test "$(cat /tmp/doctors-reviews-data/browser/probe)" = ok
+      - name: Start server
+        run: |
           docker run -d --name doctors-reviews-smoke --init --shm-size=256m \
             -e STARTUP_WARMUP=false -e BROWSER_HEADLESS=true \
             -p 127.0.0.1:19000:9000 doctors-reviews:ci
-          trap 'docker logs doctors-reviews-smoke; docker rm -f doctors-reviews-smoke' EXIT
-          if ! curl --noproxy '*' --fail --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:19000/health; then
-            docker logs doctors-reviews-smoke 2>&1 | tail -15 | while IFS= read -r line; do echo "::error::$line"; done
-            exit 1
-          fi
+      - name: Verify server health
+        run: |
+          curl --noproxy '*' --fail --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:19000/health
+      - name: Server diagnostics
+        if: always()
+        run: |
+          docker logs doctors-reviews-smoke 2>&1 | tail -20 | while IFS= read -r line; do echo "::warning::$line"; done
+          docker rm -f doctors-reviews-smoke || true
