@@ -1,4 +1,5 @@
 import asyncio
+import json
 import secrets
 import logging
 import os
@@ -18,7 +19,13 @@ from app import security
 from collectors.base import CollectorError, InvalidURLError, Platform, SourceBlockedError
 from collectors.browser import close_browser, collect_with_browser, stats as browser_stats
 from collectors.prodoctorov import with_all_reviews
-from sentiment_service import check_batch_reviews_sentiment, check_review_sentiment
+from sentiment_service import (
+    SentimentError,
+    ai_configured,
+    check_batch_reviews_sentiment,
+    check_review_sentiment,
+    close_sentiment_client,
+)
 
 
 load_dotenv()
@@ -27,12 +34,10 @@ WARMUP_CHECKS = (
     (Platform.SBERZDOROVIE, os.getenv("TEST_URL", "https://ekb.docdoc.ru/doctor/Mozgalina_Irina")),
     (Platform.PRODOCTOROV, os.getenv("PRODOCTOROV_TEST_URL", "https://prodoctorov.ru/ekaterinburg/vrach/248920-shakirov/")),
 )
-AI_API_URL = os.getenv("AI_API_URL")
-AI_API_KEY = os.getenv("AI_API_KEY")
-AI_MODEL = os.getenv("AI_MODEL")
 API_AUTH_ENABLED = os.getenv("API_AUTH_ENABLED", "false").lower() in {"1", "true", "yes"}
 API_KEY = os.getenv("API_KEY", "")
 SENTIMENT_MAX_BODY_BYTES = int(os.getenv("SENTIMENT_MAX_BODY_BYTES", "1048576"))
+MAX_SENTIMENT_BATCH = int(os.getenv("MAX_SENTIMENT_BATCH", "100"))
 CACHE_TTL = float(os.getenv("CACHE_TTL_SECONDS", "900"))
 CACHE_STALE_TTL = float(os.getenv("CACHE_STALE_TTL_SECONDS", "86400"))
 BLOCKED_CACHE_TTL = float(os.getenv("BLOCKED_CACHE_TTL_SECONDS", "30"))
@@ -104,6 +109,7 @@ async def lifespan(app: fastapi.FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
         app.state.collections.clear()
         await close_browser()
+        await close_sentiment_client()
 
 
 app = fastapi.FastAPI(lifespan=lifespan)
@@ -246,25 +252,69 @@ async def get_reviews(response: Response, url: str | None = None, platform: Plat
 
 @app.post("/api/v1/checkSentiment")
 async def sentiment_route(request: Request):
-    if request.headers.get("content-length") and int(request.headers["content-length"]) > SENTIMENT_MAX_BODY_BYTES:
-        return JSONResponse(status_code=413, content={"error": "request_too_large"})
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_bytes = int(declared)
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=400, content={"error": "invalid_content_length"})
+        if declared_bytes < 0:
+            return JSONResponse(status_code=400, content={"error": "invalid_content_length"})
+        if declared_bytes > SENTIMENT_MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"error": "request_too_large"})
     try:
         body = await request.body()
-        if len(body) > SENTIMENT_MAX_BODY_BYTES:
-            return JSONResponse(status_code=413, content={"error": "request_too_large"})
-        data = await request.json()
-    except Exception:
-        return JSONResponse(status_code=400, content={"error": "invalid_json"})
-    if not AI_API_KEY or not AI_API_URL or not AI_MODEL:
-        return {"error": "sentiment_unavailable"}
-    if isinstance(data.get("reviews"), list):
-        return await check_batch_reviews_sentiment(data["reviews"])
-    if not data.get("review"):
-        return {"error": "review_missing"}
-    try:
-        return {"sentiment": await check_review_sentiment(data["review"])}
     except Exception:
         metrics["errors"] += 1
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+    if len(body) > SENTIMENT_MAX_BODY_BYTES:
+        return JSONResponse(status_code=413, content={"error": "request_too_large"})
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+    if not isinstance(data, dict):
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+
+    # Client errors are reported before server capability, so a broken request is never masked
+    # by "sentiment_unavailable".
+    if "reviews" in data:
+        reviews = data["reviews"]
+        if not isinstance(reviews, list) or not all(isinstance(item, dict) for item in reviews):
+            return JSONResponse(status_code=400, content={"error": "invalid_batch"})
+        if MAX_SENTIMENT_BATCH >= 0 and len(reviews) > MAX_SENTIMENT_BATCH:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "batch_too_large", "details": f"At most {MAX_SENTIMENT_BATCH} reviews per request"},
+            )
+        if not reviews:
+            # An empty batch needs no provider call, so it must not fail on a missing AI config.
+            return {"results": []}
+        if not ai_configured():
+            return JSONResponse(status_code=503, content={"error": "sentiment_unavailable"})
+        return await _run_sentiment(lambda: check_batch_reviews_sentiment(reviews))
+
+    review = data.get("review")
+    if not isinstance(review, str) or not review.strip():
+        return JSONResponse(status_code=400, content={"error": "review_missing"})
+    if not ai_configured():
+        return JSONResponse(status_code=503, content={"error": "sentiment_unavailable"})
+    sentiment = await _run_sentiment(lambda: check_review_sentiment(review))
+    if isinstance(sentiment, JSONResponse):
+        return sentiment
+    return {"sentiment": sentiment}
+
+
+async def _run_sentiment(call):
+    try:
+        return await call()
+    except SentimentError as error:
+        metrics["errors"] += 1
+        logger.warning("sentiment failed code=%s status=%s reason=%s", error.code, error.status_code, error)
+        return JSONResponse(status_code=error.status_code, content={"error": error.code, "details": str(error)})
+    except Exception:
+        metrics["errors"] += 1
+        logger.exception("sentiment failed unexpectedly")
         return JSONResponse(status_code=500, content={"error": "sentiment_error"})
 
 

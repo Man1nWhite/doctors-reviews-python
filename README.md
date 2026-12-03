@@ -90,6 +90,8 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
 | `AI_API_URL`, `AI_API_KEY`, `AI_MODEL` | — | OpenAI-совместимый провайдер для анализа тональности |
+| `AI_TIMEOUT_SECONDS` | `30` | Таймаут одного запроса к ИИ-провайдеру (по умолчанию у SDK — 10 минут) |
+| `MAX_SENTIMENT_BATCH` | `100` | Максимум отзывов в одном запросе `checkSentiment` |
 | `API_AUTH_ENABLED`, `API_KEY` | `false`, пусто | Проверка заголовка `X-API-Key` на всех роутах, кроме `/`, `/favicon.ico` и `/health` |
 | `CORS_ORIGINS` | пусто | Разрешённые origin через запятую |
 | `CACHE_TTL_SECONDS` | `900` | Сколько секунд успешный ответ считается свежим; `0` отключает кэш |
@@ -349,6 +351,24 @@ curl -X POST http://127.0.0.1:9000/api/v1/checkSentiment \
   -H 'X-API-Key: change-this-api-key' \
   -d '{"review":"Врач помог, лечение дало отличный результат"}'
 ```
+
+Ответы `POST /api/v1/checkSentiment`:
+
+| Статус | `error` | Когда |
+| --- | --- | --- |
+| `200` | — | `{"sentiment": ...}` для `review`, `{"results": [...]}` для `reviews` |
+| `400` | `invalid_content_length` | `Content-Length` не число или отрицательный |
+| `400` | `invalid_json` | тело не JSON или JSON не объект (`[]`, `null`, `"x"`, `123`) |
+| `400` | `invalid_batch` | `reviews` не массив объектов |
+| `400` | `batch_too_large` | больше `MAX_SENTIMENT_BATCH` отзывов в запросе |
+| `400` | `review_missing` | нет ни `review`, ни `reviews`, либо `review` пустой/не строка |
+| `413` | `request_too_large` | тело больше `SENTIMENT_MAX_BODY_BYTES` |
+| `429` | `ai_rate_limited` | провайдер вернул `RateLimitError` |
+| `502` | `ai_api_error`, `ai_invalid_response` | ошибка провайдера или невалидный JSON в ответе модели |
+| `503` | `sentiment_unavailable` | не заданы `AI_API_URL`/`AI_API_KEY`/`AI_MODEL` |
+| `500` | `sentiment_error` | непредвиденная ошибка |
+
+Пустой массив `{"reviews": []}` возвращает `200 {"results": []}` без обращения к провайдеру.
 
 ## Тесты
 
