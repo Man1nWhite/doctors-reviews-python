@@ -25,7 +25,7 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 | ID | Title | Severity | Files | Status |
 |----|-------|----------|-------|--------|
 | P0.1 | Proxy URL built by string concatenation → `:None` / broken IPv6 / scheme-less proxies | High (breaks proxying entirely) | `collectors/browser.py` | **done** |
-| P0.2 | `/api/v1/checkSentiment` returns HTTP 200 for errors and HTTP 500 on bad input | High | `main.py`, `sentiment_service.py` | open |
+| P0.2 | `/api/v1/checkSentiment` returns HTTP 200 for errors and HTTP 500 on bad input | High | `main.py`, `sentiment_service.py` | **done** |
 | P0.3 | `/otzivi` appended after the query string | High (wrong URL upstream) | `main.py`, `collectors/prodoctorov.py` | **done** |
 | P0.4 | Browser timeout reported as `source_blocked` (503) instead of 504 | High (wrong status + poisons block cache) | `collectors/browser.py` | **done** |
 | P0.5 | Uncaught `lxml.etree.ParserError` on empty HTML | Medium | `collectors/sberzdorovie.py`, `collectors/prodoctorov.py` | **done** |
@@ -34,7 +34,7 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 | P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | open |
 | P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | open |
 | P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | open |
-| P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | open |
+| P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | **done** |
 | P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
 | P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | open |
 | P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | open |
@@ -45,7 +45,9 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 
 ### Progress
 
-**Batch 1 landed** (P0.1, P0.3, P0.4, P0.5, P0.6, P0.7) — see the "Batch 1 implementation notes" section at the end of this document for exactly what changed, what was deliberately left out, and how it was verified. Suite after Batch 1: **212 passed, 1 skipped in 45.6s** (was 182 passed, 1 skipped in 43.6s; +30 new tests).
+**Batch 1 landed** (P0.1, P0.3, P0.4, P0.5, P0.6, P0.7) — see the "Batch 1 implementation notes" section at the end of this document. Suite after Batch 1: **212 passed, 1 skipped in 45.6s**.
+
+**Batch 2 landed** (P0.2, P1.3) — **all P0 items except P0.8 are closed**. Suite after Batch 2: **250 passed, 1 skipped in 45.6s**.
 
 ---
 
@@ -424,3 +426,32 @@ Scope: P0.1, P0.3, P0.4, P0.5, P0.6, P0.7 (+30 tests). Suite: **212 passed, 1 sk
 - **P0.8** (proxy-header trust) is unchanged: it needs a config/README decision (`TRUSTED_PROXY_IPS`), and changing `uvicorn.run` arguments without that decision would silently alter rate-limit keying.
 - The `blocked_cache` interaction with 504s: `main.py::_collect_and_cache` only caches a blocked result when `refresh` or `SourceBlockedError`, so a 504 is no longer stored as a CAPTCHA. Verified by reading; no code change needed.
 - Cache keys change for ProDoctorov `all_reviews` requests with query strings (they now contain `.../123/otzivi?a=1` instead of `...?a=1/otzivi`). Old entries are TTL-bounded, so no migration is required.
+
+---
+
+## Batch 2 implementation notes
+
+Scope: P0.2 (sentiment route contract) and P1.3 (AI client lifecycle), landed together because both restructure the same error path. Suite: **250 passed, 1 skipped**.
+
+### What changed
+
+| Task | Change |
+|---|---|
+| P0.2 | `sentiment_route` was rewritten: `Content-Length` is parsed defensively (`400 invalid_content_length`, negatives included), the body is re-checked against `SENTIMENT_MAX_BODY_BYTES` after reading (`413`, works with chunked bodies too), `json.loads` + `isinstance(dict)` gate the payload (`400 invalid_json`), batch entries must be objects (`400 invalid_batch`) and the batch is capped by the new `MAX_SENTIMENT_BATCH` (default 100, `400 batch_too_large`), and the AI-configuration check moved **behind** all client-side validation so a broken request is never masked by `503`. Empty `{"reviews": []}` short-circuits to `200 {"results": []}` without a provider call. |
+| P0.2 | Error mapping moved into `sentiment_service.SentimentError` subclasses with `status_code`/`code`; `main._run_sentiment` maps them to `429 ai_rate_limited`, `502 ai_api_error`, `502 ai_invalid_response`, `503 sentiment_unavailable`, and `500 sentiment_error` for anything unexpected. No path returns `200` with an `"error"` key any more. |
+| P0.2 | Service-side guards: empty `choices`, `content is None`/blank, JSON that is not an object, and labels outside `{positive, negative, neutral}` (→ `unknown`). `check_review_sentiment` no longer has the `"error"` fallback; the dead `500` branch in the route is gone. |
+| P1.3 | `AsyncOpenAI(..., timeout=AI_TIMEOUT_SECONDS)` (default 30 s instead of the SDK's 10 min); `close_sentiment_client()` added and awaited in the lifespan `finally` next to `close_browser()`; `ai_configured()` is now the only place that reads the AI config, and `main.py` no longer duplicates `AI_API_URL/KEY/MODEL`. |
+| Docs | README gained the `AI_TIMEOUT_SECONDS` / `MAX_SENTIMENT_BATCH` rows and a status-code table for the endpoint; `.env.example` lists both new variables. |
+
+### New tests (38)
+
+- Route: invalid/negative/float/empty `Content-Length` → 400; oversized body with and without `Content-Length` → 413 (the no-header case uses a bare `Request` so the test controls framing exactly); non-object JSON (`[]`, `"text"`, `null`, `123`, `true`) → 400; five invalid `reviews` shapes → 400; oversized batch → 400; empty batch without AI config → 200; missing AI config → 503; five missing/invalid `review` shapes → 400 even when AI is unconfigured; each `SentimentError` subclass → its HTTP status on both the single and batch paths; unexpected exception → 500.
+- Service: invalid AI JSON, non-object AI JSON, `content=None`, empty `choices`, unknown/uppercase/null labels, missing config, `RateLimitError` → 429 class, `APIStatusError` → 502 class, idempotent close, and a lifespan test asserting both closers run.
+
+### Notes / follow-ups
+
+- `AI_*` are no longer attributes of `main`; `tests/test_sentiment.py` now patches `sentiment_service` instead (that fixture change is the only test-contract change).
+- `check_batch_reviews_sentiment` raises `ValueError` for non-dict items as a defensive guard; the route validates first, so this is unreachable via HTTP.
+- Response-shape change for clients: failures that used to be `200` now carry 4xx/5xx. Anyone parsing `resp.json()["error"]` from a 200 must switch to checking the status code — worth a line in the release notes.
+
+---
