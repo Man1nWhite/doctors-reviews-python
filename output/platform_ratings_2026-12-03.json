@@ -1,0 +1,138 @@
+{
+  "collected_at": "2026-12-03T00:00:00+00:00",
+  "source": "fetch_page: prodoctorov.ru, doctu.ru, yandex.ru/medicine",
+  "purpose": "снимок живых рейтингов площадок; не участвует в rate_doctors.py, пока нет слоя агрегатов",
+  "note": "агрегат нельзя разложить на поштучные отзывы без искажения D/E — см. output/top3_refresh_2026-12-03.md",
+  "profiles": [
+    {
+      "doctor_id": "dzhatieva_diana",
+      "prodoctorov": {
+        "rating_5": 4.6,
+        "reviews": 9,
+        "site_updated": "2026-11-19",
+        "visible_texts": 9,
+        "positive_texts": 9,
+        "negative_texts": 0,
+        "url": "https://prodoctorov.ru/moskva/vrach/778618-dzhatieva/"
+      },
+      "doctu": {
+        "rating_5": 4.0,
+        "reviews": 6,
+        "site_updated": "2026-12-03",
+        "min_rating_5": 1.0,
+        "negative_reviews": 1,
+        "negative_date": "2024-05-19",
+        "url": "https://doctu.ru/msk/doctor/dzhatieva-diana-nikolaevna"
+      },
+      "sberzdorovie": {
+        "ratings_5": [
+          5.0,
+          4.0
+        ],
+        "reviews": 2
+      },
+      "combined_avg_5": 4.37
+    },
+    {
+      "doctor_id": "ermakova_evgeniya",
+      "prodoctorov": {
+        "rating_5": 3.7,
+        "reviews": 3,
+        "site_updated": "2026-11-11",
+        "visible_texts": 3,
+        "positive_texts": 3,
+        "negative_texts": 0,
+        "url": "https://prodoctorov.ru/moskva/vrach/1032864-ermakova/"
+      },
+      "yandex": {
+        "rating_5": 5.0,
+        "reviews": 5,
+        "doctor_reviews": 3,
+        "clinic_reviews": 2,
+        "url": "https://yandex.ru/medicine/doctor/yermakova_yevgeniya_65x0gEh2P369a"
+      },
+      "combined_avg_5": 4.35
+    },
+    {
+      "doctor_id": "ogneva_natalya",
+      "prodoctorov": {
+        "rating_5": 2.5,
+        "reviews": 11,
+        "site_updated": "2025-02-21",
+        "annulled": 2,
+        "deleted_by_author": 1,
+        "url": "https://prodoctorov.ru/moskva/vrach/216399-ogneva/"
+      },
+      "yandex": {
+        "total_reviews": 15,
+        "visible_ratings_5": [
+          1.0,
+          2.0,
+          1.0,
+          5.0,
+          3.0
+        ],
+        "visible_avg_5": 2.4,
+        "url": "https://yandex.ru/medicine/doctor/ogneva_natalya_jibq3imocZHEw"
+      },
+      "sberzdorovie": {
+        "ratings_5": [
+          1.0,
+          1.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0
+        ],
+        "reviews": 7
+      },
+      "doctu": {
+        "rating_5": 4.7,
+        "reviews": 5,
+        "all_positive": true,
+        "url": "https://doctu.ru/msk/doctor/ogneva-natalja-anatolevna"
+      },
+      "combined_avg_5": 3.0
+    },
+    {
+      "doctor_id": "sevostyanenko_elizaveta",
+      "prodoctorov": {
+        "rating_5": 4.8,
+        "reviews": 9,
+        "site_updated": "2026-12-01",
+        "visible_texts": 7,
+        "positive_texts": 7,
+        "url": "https://prodoctorov.ru/moskva/vrach/1331459-sevostyanenko/"
+      },
+      "combined_avg_5": 4.8
+    },
+    {
+      "doctor_id": "tarasova_tatyana",
+      "prodoctorov": {
+        "rating_5": 4.0,
+        "reviews": 11,
+        "site_updated": "2026-11-20",
+        "url": "https://prodoctorov.ru/moskva/vrach/386283-tarasova/"
+      },
+      "doctu": {
+        "rating_5": 4.6,
+        "reviews": 7,
+        "all_positive": true,
+        "url": "https://doctu.ru/msk/doctor/tarasova-tatjana-sergeevna"
+      },
+      "yandex": {
+        "total_reviews": 24,
+        "visible_ratings_5": [
+          5.0,
+          1.0,
+          5.0,
+          1.0,
+          1.0
+        ],
+        "visible_avg_5": 2.6
+      },
+      "combined_avg_5": 3.88
+    }
+  ]
+}
