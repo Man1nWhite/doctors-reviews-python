@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -99,7 +100,7 @@ def rating_to_5(value: Any, *, unrated: bool = False) -> float | str:
         number = float(value)
     except (TypeError, ValueError):
         return ""
-    if number < 0:
+    if not math.isfinite(number) or not 0 <= number <= 100:
         return ""
     # В ответе API рейтинг нормализован к шкале 0..100 (100 = 5 звёзд).
     # Нуль — валидная оценка «Ужасно» на ПроДокторов, её нельзя выбрасывать
@@ -109,7 +110,7 @@ def rating_to_5(value: Any, *, unrated: bool = False) -> float | str:
 
 
 def review_rating_5(review: dict[str, Any]) -> float | str:
-    return rating_to_5(review.get("rating", 0), unrated=bool(review.get("unrated")))
+    return rating_to_5(review.get("rating"), unrated=bool(review.get("unrated") or review.get("rating_assumed")))
 
 
 def build_request_url(api_url: str, url: str, platform: str, all_reviews: bool) -> str:
@@ -230,7 +231,7 @@ def flatten_records(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "author": review.get("name", ""),
                 "date": review.get("date", ""),
                 "date_beauty": review.get("date_beauty", ""),
-                "rating_100": "" if review.get("unrated") else review.get("rating", 0),
+                "rating_100": "" if review.get("unrated") or review.get("rating_assumed") else review.get("rating", ""),
                 "rating_5": review_rating_5(review),
                 "message": review.get("message", ""),
                 "doctor_url": record.get("url", ""),
@@ -287,6 +288,8 @@ def render_summary(records: list[dict[str, Any]], issues: list[dict[str, Any]], 
         "",
         "Рейтинг в ответе API нормализован к шкале 0–100; в отчёте `rating_5` — перевод в 5-балльную шкалу.",
         "Положительными считаются отзывы с `rating_5 >= 4`, отрицательными — `< 3`.",
+        "Количество отзывов — все записи, включая дубликаты и отзывы без опубликованной оценки; "
+        "средний балл и числа положительных/отрицательных исключают дубликаты, неопубликованные и условные оценки.",
         "",
         "## Сводка по врачам",
         "",

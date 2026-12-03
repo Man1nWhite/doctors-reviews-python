@@ -436,3 +436,158 @@ def test_extra_review_layer_is_separate():
     # Манифест сбора через API не расширялся: новые врачи добавлены только в сравнение.
     manifest = collect_reviews.load_manifest(ROOT / "doctors.json")
     assert len(manifest) == 15
+
+
+def test_detail_verdict_uses_computed_score_and_excludes_assumed_reviews(tmp_path):
+    profiles = json.loads((ROOT / "output" / "doctor_profiles.json").read_text(encoding="utf-8"))
+    ratings, reviews = rate_doctors.build_ratings(profiles, ROOT / "output")
+    row = next(row for row in ratings if row["doctor_id"] == "avramenko_marina")
+    row["score_10"] = 6.4
+    row["rank"] = 7
+    reviews["avramenko_marina"].append({
+        "usable": True, "rating_assumed": True, "rating_5": 5.0,
+        "message": "Уникальный отзыв про диабет", "layer": "external", "date": "2025",
+    })
+    text = rate_doctors.render_detail(profiles, ratings, reviews, ["avramenko_marina"],
+                                      rate_doctors.EXTRA_NOTES, title="Test", intro="", closing=[])
+    verdict = text.split("### Итог", 1)[1].split("Источники:", 1)[0]
+    assert "6.4/10" in verdict
+    assert "Уникальный отзыв" not in text
+
+
+def test_generated_extra_verdicts_match_ratings(tmp_path):
+    import re
+    assert rate_doctors.main(["--output-dir", str(tmp_path), "--reviews-dir", str(ROOT / "output")]) == 0
+    ratings = json.loads((tmp_path / "doctor_ratings.json").read_text(encoding="utf-8"))["ratings"]
+    text = (tmp_path / "comparison_extra.md").read_text(encoding="utf-8")
+    for doctor_id in rate_doctors.NEW_DOCTOR_IDS:
+        row = next(row for row in ratings if row["doctor_id"] == doctor_id)
+        section = next(part for part in re.split(r"(?m)^## ", text) if row["doctor"] in part.splitlines()[0])
+        verdict = section.split("### Итог", 1)[1].split("Источники:", 1)[0]
+        assert f"{row['score_10']:.1f}/10" in verdict
+
+
+@pytest.mark.parametrize("failure,delay", [("429", 7), ("503", 1), ("url", 1), ("json", 1)])
+def test_fetch_reviews_retries_transient_errors(monkeypatch, failure, delay):
+    import io
+    import urllib.error
+    from unittest.mock import Mock
+    if failure in {"429", "503"}:
+        code = int(failure)
+        first = urllib.error.HTTPError("https://example.org", code, "error", {"Retry-After": "7"} if code == 429 else {}, io.BytesIO(b'{}'))
+    elif failure == "url":
+        first = urllib.error.URLError("connection")
+    else:
+        first = {"error": "source_blocked"}
+    fetch = Mock(side_effect=[first, {"reviews": []}])
+    monkeypatch.setattr(collect_reviews, "http_get_json", fetch)
+    delays = []
+    payload, error = collect_reviews.fetch_reviews("https://api.example.org", "https://docdoc.ru/a", "sberzdorovie", all_reviews=False, api_key="", timeout=1, max_retries=2, base_delay=0, sleep=delays.append)
+    assert payload == {"reviews": []} and error is None
+    assert delays == [delay]
+
+
+def test_fetch_reviews_does_not_retry_400(monkeypatch):
+    import io
+    import urllib.error
+    from unittest.mock import Mock
+    fetch = Mock(side_effect=urllib.error.HTTPError("https://example.org", 400, "bad", {}, io.BytesIO(b'{}')))
+    monkeypatch.setattr(collect_reviews, "http_get_json", fetch)
+    delays = []
+    payload, error = collect_reviews.fetch_reviews("https://api.example.org", "https://docdoc.ru/a", "sberzdorovie", all_reviews=False, api_key="", timeout=1, max_retries=2, base_delay=0, sleep=delays.append)
+    assert payload is None and error["http_status"] == 400
+    assert fetch.call_count == 1 and not delays
+
+
+def test_collect_records_success_and_reports_invalid_targets(monkeypatch):
+    from unittest.mock import Mock
+    doctors = [{"id": "a", "name": "A", "expected_name": "A", "urls": [
+        {"platform": "sberzdorovie", "url": "https://docdoc.ru/a"},
+        {"platform": "prodoctorov", "url": ""},
+        {"platform": "unsupported", "url": "https://example.org"},
+    ]}]
+    fetch = Mock(return_value=({"title": "A", "reviews": [{"message": "ok"}]}, None))
+    monkeypatch.setattr(collect_reviews, "fetch_reviews", fetch)
+    delays = []
+    records, issues = collect_reviews.collect(doctors, api_url="https://api.example.org", api_key="", all_reviews=True,
+                                               timeout=1, max_retries=1, delay=2, sleep=delays.append)
+    assert len(records) == 1 and len(records[0]["reviews"]) == 1
+    assert len(issues) == 2 and fetch.call_count == 1
+    assert fetch.call_args.kwargs["all_reviews"] is True
+    assert delays == [2]
+
+
+@pytest.mark.parametrize("updated, expected", [
+    ("2026-10-29", 2), ("29.10.2026", 2), ("2026-10-29T10:20:30Z", 2),
+    ("2026", 2), ("2024-01-01", 1), (None, 1), ("29.99.2026", 1), ("invalid", 1),
+])
+def test_experience_handles_page_date_formats_and_missing_dates(updated, expected):
+    assert rate_doctors.score_experience({"experience_years": 15, "page_updated": updated}) == expected
+
+
+@pytest.mark.parametrize("years", [None, "unknown", True, -5, float("nan")])
+def test_experience_handles_invalid_years(years):
+    assert rate_doctors.score_experience({"experience_years": years, "page_updated": "2026-01-01"}) == 0
+
+
+def test_summary_excludes_assumed_and_invalid_ratings():
+    reviews = [
+        {"rating": 100}, {"rating": 20, "duplicate_of": "1"},
+        {"rating": 100, "rating_assumed": True}, {"rating": 0, "unrated": True},
+        {"rating": "nan"}, {"rating": 101}, {"message": "missing rating"},
+    ]
+    record = {"doctor_id": "test", "doctor": "Test", "clinic": "Clinic", "platform": "sberzdorovie", "reviews": reviews}
+    summary = collect_reviews.render_summary([record], [], 1)
+    assert "| Test | Clinic | sberzdorovie | 7 | 5.00 | 1 | 0 |" in summary
+    assert "включая дубликаты" in summary
+    assert collect_reviews.review_rating_5(reviews[2]) == ""
+    assert collect_reviews.review_rating_5(reviews[4]) == ""
+
+
+def test_review_layers_skip_missing_and_invalid_ratings(tmp_path):
+    (tmp_path / "reviews.json").write_text(json.dumps([{"doctor_id": "a", "reviews": [
+        {"message": "zero", "rating": 0}, {"message": "missing"},
+        {"message": "null", "rating": None}, {"message": "invalid", "rating": "nan"},
+        {"message": "out of range", "rating": 101},
+    ]}]), encoding="utf-8")
+    reviews = rate_doctors.load_review_layers(tmp_path)["a"]
+    assert [item["usable"] for item in reviews] == [True, False, False, False, False]
+    assert rate_doctors.score_review_layers(reviews)[1:3] == (0.0, 1)
+
+
+def test_render_markdown_does_not_hardcode_old_top_scores():
+    profiles = json.loads((ROOT / "output" / "doctor_profiles.json").read_text(encoding="utf-8"))
+    ratings, _ = rate_doctors.build_ratings(profiles, ROOT / "output")
+    ratings[0]["score_10"] = 9.9
+    text = rate_doctors.render_markdown(profiles, ratings)
+    interpretation = text.split("### Как читать результат", 1)[1].split("## Рейтинг", 1)[0]
+    for row in ratings[:3]:
+        assert f"{row['doctor']}**: {row['score_10']:.1f}/10" in interpretation
+
+
+def test_assumed_ratings_do_not_affect_scores_in_any_review_layer(tmp_path):
+    (tmp_path / "reviews.json").write_text(json.dumps([{"doctor_id": "a", "reviews": [
+        {"message": "диабет", "rating": 100, "rating_assumed": True} for _ in range(3)
+    ]}]), encoding="utf-8")
+    reviews = rate_doctors.load_review_layers(tmp_path)["a"]
+    assert all(item["rating_assumed"] for item in reviews)
+    assert rate_doctors.score_review_layers(reviews)[0] == 0
+    assert rate_doctors.score_topic_reviews(reviews) == 0
+
+
+def test_dynamic_notes_use_current_rating_values():
+    profiles = json.loads((ROOT / "output" / "doctor_profiles.json").read_text(encoding="utf-8"))
+    ratings, reviews = rate_doctors.build_ratings(profiles, ROOT / "output")
+    row = next(item for item in ratings if item["doctor_id"] == "ogneva_natalya")
+    row.update(score_10=6.2, rank=8, experience_years=23, verified_avg_rating_5=4.1)
+    row["components"] = {**row["components"], "E": 0}
+    text = rate_doctors.render_detail(profiles, ratings, reviews, ["ogneva_natalya"],
+                                      rate_doctors.TOP3_NOTES, title="Test", intro="", closing=[])
+    assert "6.2/10" in text and "8-е место" in text
+    assert "4.10 из" in text and "критерий E=0" in text
+
+
+def test_committed_rating_reports_match_generator(tmp_path):
+    assert rate_doctors.main(["--output-dir", str(tmp_path), "--reviews-dir", str(ROOT / "output")]) == 0
+    for filename in ("doctor_ratings.json", "doctor_ratings.csv", "doctor_ratings.md", "top3_detail.md", "comparison_extra.md"):
+        assert (tmp_path / filename).read_bytes() == (ROOT / "output" / filename).read_bytes(), filename

@@ -66,6 +66,7 @@ def make_browser(tmp_path):
         factory = AsyncMock(return_value=manager)
         validator = options.pop("url_validator", AsyncMock())
         options.setdefault("proxy", "")
+        options.setdefault("startup_delay", 0)
         client = CamoufoxClient(profile_dir=str(tmp_path / "profile"), factory=factory, url_validator=validator, **options)
         return client, context, manager, factory
     return make
@@ -391,3 +392,172 @@ async def test_page_mode_does_not_fetch_additional_reviews(make_browser):
     assert len(result.reviews) == 1
     page.evaluate.assert_not_called()
     await client.close()
+
+
+@pytest.mark.parametrize("proxy,expected", [
+    (None, None), ("", None),
+    ("http://proxy.example", {"server": "http://proxy.example"}),
+    ("http://proxy.example:8080", {"server": "http://proxy.example:8080"}),
+    ("http://user:p%40ss@proxy.example:8080", {"server": "http://proxy.example:8080", "username": "user", "password": "p@ss"}),
+    ("http://[::1]:8080", {"server": "http://[::1]:8080"}),
+])
+def test_proxy_url_format(proxy, expected):
+    from collectors.browser import _camoufox_proxy
+    assert _camoufox_proxy(proxy) == expected
+
+
+@pytest.mark.asyncio
+async def test_collection_deadline_is_gateway_timeout_and_closes_page(make_browser):
+    page = FakePage(sber_html())
+    async def wait(*args, **kwargs):
+        await asyncio.Event().wait()
+    page.wait_for_selector.side_effect = wait
+    client, _, _, _ = make_browser(page, timeout=0.05)
+    with pytest.raises(SourceHTTPError) as error:
+        await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    assert error.value.status_code == 504
+    page.close.assert_awaited_once()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_collection_before_replacing_client(monkeypatch):
+    import collectors.browser as browser
+    monkeypatch.setattr(browser, "_browser_lock", asyncio.Lock())
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def collecting(*args):
+        entered.set()
+        await release.wait()
+        return "result"
+    client = SimpleNamespace(collect=AsyncMock(side_effect=collecting), close=AsyncMock())
+    monkeypatch.setattr(browser, "_browser", client)
+    task = asyncio.create_task(browser.collect_with_browser(SBER_URL, Platform.SBERZDOROVIE))
+    await entered.wait()
+    closing = asyncio.create_task(browser.close_browser())
+    await asyncio.sleep(0)
+    client.close.assert_not_awaited()
+    release.set()
+    assert await task == "result"
+    await closing
+    client.close.assert_awaited_once()
+    assert browser._browser is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_type", [TimeoutError, __import__("playwright.async_api", fromlist=["TimeoutError"]).TimeoutError])
+async def test_navigation_timeout_is_504_and_closes_page(make_browser, timeout_type):
+    page = FakePage(sber_html())
+    page.goto = AsyncMock(side_effect=timeout_type("navigation timed out"))
+    client, _, _, _ = make_browser(page)
+    with pytest.raises(SourceHTTPError) as error:
+        await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    assert error.value.status_code == 504
+    page.close.assert_awaited_once()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_more_reviews_fetches_multiple_pages(make_browser):
+    page = FakePage(sber_html(total=4))
+    page.evaluate.side_effect = [
+        {"status": 200, "content": json.dumps({"reviews": [{"id": 2, "text": "Second"}, {"id": 3, "text": "Third"}]})},
+        {"status": 200, "content": json.dumps({"reviews": [{"id": 4, "text": "Fourth"}]})},
+    ]
+    client, _, _, _ = make_browser(page)
+    result = await client.collect(SBER_URL, Platform.SBERZDOROVIE, all_reviews=True)
+    assert [review.id for review in result.reviews] == ["1", "2", "3", "4"]
+    urls = [call.args[1]["url"] for call in page.evaluate.call_args_list]
+    assert "offset=1" in urls[0] and "offset=3" in urls[1]
+    assert "if (!response.body)" in page.evaluate.call_args_list[0].args[0]
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_navigation_abort_surfaces_route_validation_error(make_browser):
+    page = FakePage(sber_html())
+    async def goto(url, **kwargs):
+        await page.request("https://attacker.invalid/")
+        raise RuntimeError("navigation aborted")
+    page.goto = AsyncMock(side_effect=goto)
+    client, _, _, _ = make_browser(page)
+    with pytest.raises(InvalidURLError):
+        await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    page.close.assert_awaited_once()
+    await client.close()
+
+
+@pytest.mark.parametrize("proxy", ["ftp://proxy.example", "http://", "http://[::1", "http://proxy:bad"])
+def test_invalid_proxy_scheme_or_address_is_rejected(proxy):
+    from collectors.browser import _camoufox_proxy
+    with pytest.raises(BrowserUnavailableError):
+        _camoufox_proxy(proxy)
+
+
+def test_proxy_environment_whitespace_and_ipv6_redaction(monkeypatch):
+    from app.proxy import proxy_label, resolve_proxy
+    monkeypatch.setenv("HTTPS_PROXY", "  ")
+    monkeypatch.setenv("HTTP_PROXY", " http://user:secret@[::1]:8080 ")
+    assert resolve_proxy(None) == "http://user:secret@[::1]:8080"
+    assert proxy_label(resolve_proxy(None)) == "http://[::1]:8080"
+    assert resolve_proxy("") is None
+
+
+@pytest.mark.asyncio
+async def test_proxy_password_redacted_from_navigation_error(make_browser, caplog):
+    page = FakePage(sber_html())
+    page.goto = AsyncMock(side_effect=RuntimeError("proxy http://alice:secret@proxy.example:8080 password secret"))
+    client, _, _, _ = make_browser(page, proxy="http://alice:secret@proxy.example:8080")
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(BrowserNavigationError) as error:
+            await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    assert "secret" not in str(error.value) and "secret" not in caplog.text
+    assert "alice" not in caplog.text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_pagination_respects_review_cap(make_browser):
+    page = FakePage(sber_html(total=1000))
+    page.evaluate.return_value = {"status": 200, "content": json.dumps({"reviews": [{"id": 2, "text": "Two"}, {"id": 3, "text": "Three"}]})}
+    client, _, _, _ = make_browser(page, max_reviews=2)
+    result = await client.collect(SBER_URL, Platform.SBERZDOROVIE, all_reviews=True)
+    assert [review.id for review in result.reviews] == ["1", "2"]
+    page.evaluate.assert_awaited_once()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_subresource_dns_is_coalesced_bounded_and_navigation_is_uncached(make_browser):
+    page = FakePage(sber_html())
+    validator = AsyncMock()
+    client, _, _, _ = make_browser(page, url_validator=validator)
+    await client._install_routes(page, Platform.SBERZDOROVIE, SBER_URL, [])
+    await asyncio.gather(*(page.request(f"https://assets.example/item{i}.js", main=False, resource_type="script") for i in range(20)))
+    assert validator.await_count == 1
+    for i in range(260):
+        await page.request(f"https://asset-{i}.example/a.js", main=False, resource_type="script")
+    assert len(client._dns_cache) == 256
+    await page.request(SBER_URL)
+    await page.request(SBER_URL)
+    assert validator.await_count == 263
+
+
+@pytest.mark.asyncio
+async def test_subresource_cache_expiry_and_failures_are_not_cached(make_browser, monkeypatch):
+    import collectors.browser as browser
+    now = [100.0]
+    monkeypatch.setattr(browser.time, "monotonic", lambda: now[0])
+    validator = AsyncMock()
+    client, _, _, _ = make_browser(url_validator=validator)
+    await client._validate_subresource_dns("https://asset.example/a")
+    await client._validate_subresource_dns("https://asset.example/b")
+    assert validator.await_count == 1
+    now[0] += 31
+    await client._validate_subresource_dns("https://asset.example/c")
+    assert validator.await_count == 2
+    validator.side_effect = InvalidURLError("private")
+    with pytest.raises(InvalidURLError):
+        await client._validate_subresource_dns("https://private.example/a")
+    with pytest.raises(InvalidURLError):
+        await client._validate_subresource_dns("https://private.example/b")
+    assert validator.await_count == 4

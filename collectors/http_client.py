@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from urllib.parse import urljoin, urlparse
 
 import httpx
+import httpcore
 
 from app.security import validate_public_dns
+from app.proxy import resolve_proxy
+from .pinned_backend import PublicAddressBackend
 from .base import SourceHTTPError, SourceBlockedError, is_blocked_content
 
 URLValidator = Callable[[str], Awaitable[None]]
@@ -52,14 +54,25 @@ class HTTPClient:
         self.retries = retries
         self.max_redirects = max_redirects
         self.url_validator = url_validator
-        self.proxy = proxy if proxy is not None else os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
+        self.proxy = resolve_proxy(proxy)
         self._client = client
         self._owns_client = client is None
 
     async def __aenter__(self) -> "HTTPClient":
         if self._client is None:
-            # Without an explicit proxy, httpx applies HTTP_PROXY/HTTPS_PROXY/NO_PROXY from the environment per URL scheme.
-            self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, proxy=self.proxy)
+            if self.proxy:
+                # Upstream proxies resolve destinations independently: this path is NOT pinned.
+                self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, proxy=("socks5://" + self.proxy[len("socks://"):] if self.proxy.startswith("socks://") else self.proxy))
+            else:
+                # httpx 0.28 has no public backend injection API. Its pinned httpcore
+                # pool is checked here and covered by integration tests; fail closed
+                # on an incompatible future upgrade instead of silently bypassing it.
+                transport = httpx.AsyncHTTPTransport()
+                pool = transport._pool
+                if not isinstance(pool, httpcore.AsyncConnectionPool) or not hasattr(pool, "_network_backend"):
+                    raise RuntimeError("Unsupported httpx transport; cannot enforce public-address connections")
+                pool._network_backend = PublicAddressBackend(pool._network_backend)
+                self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, transport=transport, trust_env=False)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -141,6 +154,9 @@ class HTTPClient:
                 last_error = exc
                 if attempt < self.retries:
                     await asyncio.sleep(0.2 * (2**attempt))
+            except httpx.InvalidURL as exc:
+                raise SourceHTTPError("Invalid upstream URL", status_code=502) from exc
             except httpx.RequestError as exc:
                 raise SourceHTTPError(f"HTTP request failed: {exc}", status_code=502) from exc
-        raise SourceHTTPError(f"HTTP request failed: {last_error}", status_code=504) from last_error
+        status = 504 if isinstance(last_error, httpx.TimeoutException) else 502
+        raise SourceHTTPError(f"HTTP request failed: {last_error}", status_code=status) from last_error

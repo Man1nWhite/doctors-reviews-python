@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+norecursedirs = ["data"]
+addopts = "-p no:warnings"
+
+[tool.ruff]
+target-version = "py310"
+
+# Core syntax, style errors, and Pyflakes checks.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -50,10 +50,11 @@ COPY --from=builder --chown=appuser:appuser /opt/browser-cache /opt/browser-cach
 COPY --chown=appuser:appuser main.py sentiment_service.py index.html favicon.ico check_access.py .env.example ./
 COPY --chown=appuser:appuser collectors ./collectors
 COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser docker/entrypoint.py ./docker/entrypoint.py
 
 USER appuser
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
     CMD ["/app/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health')"]
 
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1365x900x24 -nolisten tcp & sleep 1; exec /app/venv/bin/python /app/main.py"]
+CMD ["/app/venv/bin/python", "/app/docker/entrypoint.py"]

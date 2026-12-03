@@ -1,0 +1,53 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest -q
+        env:
+          STARTUP_WARMUP: 'false'
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runtime image
+        run: docker build -t doctors-reviews:ci .
+      - name: Check browser, parsers, and application lifecycle
+        run: |
+          docker run --rm --init --shm-size=256m \
+            -v "$PWD/tests/docker_smoke.py:/tmp/docker_smoke.py:ro" \
+            doctors-reviews:ci python /tmp/docker_smoke.py
+      - name: Verify persistent profile permissions
+        run: |
+          mkdir -p /tmp/doctors-reviews-data
+          chmod 777 /tmp/doctors-reviews-data
+          docker run --rm --entrypoint python \
+            -v /tmp/doctors-reviews-data:/app/data doctors-reviews:ci \
+            -c "from pathlib import Path; p=Path('/app/data/browser'); p.mkdir(); (p/'probe').write_text('ok')"
+          test "$(cat /tmp/doctors-reviews-data/browser/probe)" = ok
+      - name: Start server
+        run: |
+          docker run -d --name doctors-reviews-smoke --init --shm-size=256m \
+            -e STARTUP_WARMUP=false -e BROWSER_HEADLESS=true \
+            -p 127.0.0.1:19000:9000 doctors-reviews:ci
+      - name: Verify server health
+        run: |
+          curl --noproxy '*' --fail --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:19000/health
+      - name: Server diagnostics
+        if: always()
+        run: |
+          docker logs doctors-reviews-smoke 2>&1 | tail -20 | while IFS= read -r line; do echo "::warning::$line"; done
+          docker rm -f doctors-reviews-smoke || true

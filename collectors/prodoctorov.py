@@ -1,10 +1,20 @@
 from __future__ import annotations
 
-from lxml import html
+from urllib.parse import urlsplit, urlunsplit
+
+from lxml import etree, html
 
 from .base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, normalize_review
 from .browser import collect_with_browser
 from .http_client import HTTPClient
+
+
+def reviews_url(url: str) -> str:
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/otzivi"):
+        path += "/otzivi"
+    return urlunsplit(parts._replace(path=path))
 
 
 class ProdoctorovCollector:
@@ -14,9 +24,7 @@ class ProdoctorovCollector:
         self.http = http
 
     async def collect(self, url: str, all_reviews: bool = False) -> CollectorResult:
-        target = url.rstrip("/")
-        if all_reviews and not target.endswith("/otzivi"):
-            target += "/otzivi"
+        target = reviews_url(url) if all_reviews else url
         try:
             response = await self.http.get(target)
         except SourceBlockedError:
@@ -28,7 +36,10 @@ class ProdoctorovCollector:
 
 
 def parse_prodoctorov_page(content: str, all_reviews: bool = False) -> CollectorResult:
-    document = html.fromstring(content)
+    try:
+        document = html.fromstring(content)
+    except (etree.ParserError, ValueError) as exc:
+        raise EmptyResponseError("Prodoctorov page is empty or invalid") from exc
     cards = document.xpath('//*[contains(concat(" ", normalize-space(@class), " "), " b-review-card ")]')
     if not cards:
         raise EmptyResponseError("Prodoctorov review cards are missing")

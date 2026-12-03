@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
 from typing import Any
-from urllib.parse import urlparse
-import ipaddress
 
 from lxml import etree, html
 from pydantic import BaseModel, ConfigDict, Field
@@ -150,23 +148,9 @@ def normalize_review(raw: dict[str, Any], source: Platform | str) -> Review:
 
 
 def normalize_url(url: str, platform: Platform) -> str:
-    if not isinstance(url, str) or len(url) > 2048:
-        raise InvalidURLError("URL is missing or too long")
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
-        raise InvalidURLError("URL must use http or https")
-    if parsed.port not in (None, 80, 443):
-        raise InvalidURLError("URL port is not allowed")
-    host = parsed.hostname.lower().rstrip(".")
-    config = SOURCE_CONFIGS.get(platform)
-    if not config or not any(host == domain or host.endswith("." + domain) for domain in config.domains):
-        raise InvalidURLError("URL domain is not allowed for selected platform")
-    try:
-        if not ipaddress.ip_address(host).is_global:
-            raise InvalidURLError("URL address is not public")
-    except ValueError:
-        pass
-    return parsed._replace(fragment="").geturl()
+    # Import lazily to avoid the security module's dependency on source definitions.
+    from app.security import validate_url_shape
+    return validate_url_shape(url, platform)
 
 
 def is_blocked_content(status_code: int, content: bytes | str) -> bool:

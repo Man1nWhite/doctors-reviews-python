@@ -11,6 +11,30 @@ AI_API_URL = os.getenv("AI_API_URL")
 AI_API_KEY = os.getenv("AI_API_KEY")
 AI_MODEL = os.getenv("AI_MODEL")
 
+
+class SentimentError(Exception):
+    status_code = 502
+    code = "ai_api_error"
+
+
+class SentimentUnavailable(SentimentError):
+    status_code = 503
+    code = "sentiment_unavailable"
+
+
+class SentimentRateLimited(SentimentError):
+    status_code = 429
+    code = "ai_rate_limited"
+
+
+class SentimentAPIError(SentimentError):
+    code = "ai_api_error"
+
+
+class SentimentInvalidResponse(SentimentError):
+    code = "ai_invalid_response"
+
+
 def normalize_base_url(url: str | None) -> str | None:
     if not url:
         return url
@@ -20,11 +44,27 @@ def normalize_base_url(url: str | None) -> str | None:
     return normalized
 
 
-client = AsyncOpenAI(
-    base_url=normalize_base_url(AI_API_URL),
-    api_key=AI_API_KEY or "not-configured",
-    max_retries=3,
-)
+client: AsyncOpenAI | None = None
+
+async def close_sentiment_client() -> None:
+    """Close the provider connection pool; recreate it on the next request."""
+    global client
+    if client is not None:
+        old_client, client = client, None
+        await old_client.close()
+
+
+def _get_client() -> AsyncOpenAI:
+    global client
+    if client is None:
+        client = AsyncOpenAI(
+            base_url=normalize_base_url(AI_API_URL),
+            api_key=AI_API_KEY or "not-configured",
+            max_retries=3,
+            timeout=float(os.getenv("AI_TIMEOUT_SECONDS", "30")),
+        )
+    return client
+
 
 async def check_batch_reviews_sentiment(reviews_data: List[dict]) -> dict:
     """
@@ -60,7 +100,7 @@ Do not add any markdown formatting (like ```json). Just the raw JSON string.
 """
 
     try:
-        completion = await client.chat.completions.create(
+        completion = await _get_client().chat.completions.create(
             model=AI_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -73,44 +113,48 @@ Do not add any markdown formatting (like ```json). Just the raw JSON string.
             }
         )
 
-        content_str = completion.choices[0].message.content
-        logging.info(f"AI Batch Response: {content_str}")
+        content_str = completion.choices[0].message.content if completion.choices else None
 
         # Попытка распарсить JSON из ответа
         try:
             # Иногда модели добавляют ```json ... ```, убираем их на всякий случай
+            if not isinstance(content_str, str):
+                raise ValueError("Missing AI response")
             if "```" in content_str:
                 content_str = content_str.replace("```json", "").replace("```", "").strip()
             
             sentiment_map = json.loads(content_str)
-        except json.JSONDecodeError:
-            logging.error(f"Failed to parse AI JSON response: {content_str}")
-            return {"error": "AI response was not valid JSON", "raw_response": content_str}
+            if not isinstance(sentiment_map, dict):
+                raise ValueError("AI response must be an object")
+        except (ValueError, TypeError):
+            logging.error("Failed to parse AI JSON response")
+            raise SentimentInvalidResponse()
 
         # Формируем итоговый список результатов
         results = []
         for item in reviews_data:
-            item_id = str(item.get("id")) # Приводим к строке для матчинга ключей
+            item_id = str(item.get("id", "")) # Совпадает с идентификатором в запросе к модели
             sentiment = sentiment_map.get(item_id, "unknown")
+            sentiment = sentiment.strip().lower() if isinstance(sentiment, str) else "unknown"
+            if sentiment not in {"positive", "negative", "neutral"}:
+                sentiment = "unknown"
             results.append({"id": item_id, "sentiment": sentiment})
         
         return {"results": results}
 
-    except RateLimitError as e:
-        logging.error(f"AI API Rate Limit Error: {e}")
-        return {"error": "Rate limit exceeded. Please try again later.", "details": str(e)}
-    except APIError as e:
-        logging.error(f"AI API Error: {e}")
-        return {"error": f"AI API returned error", "details": str(e)}
-    except Exception as e:
-        logging.error(f"Batch Sentiment Analysis Error: {e}")
-        return {"error": "Internal error during batch analysis", "details": str(e)}
+    except SentimentError:
+        raise
+    except RateLimitError as exc:
+        logging.warning("AI provider rate limited the request")
+        raise SentimentRateLimited() from exc
+    except APIError as exc:
+        logging.warning("AI provider request failed: %s", type(exc).__name__)
+        raise SentimentAPIError() from exc
+    except Exception as exc:
+        logging.warning("Sentiment analysis failed: %s", type(exc).__name__)
+        raise SentimentAPIError() from exc
+
 
 async def check_review_sentiment(text: str) -> str:
-    """
-    Обертка для проверки одного отзыва через batch-механизм (для унификации).
-    """
     result = await check_batch_reviews_sentiment([{"id": "single", "text": text}])
-    if "results" in result and result["results"]:
-        return result["results"][0]["sentiment"]
-    return "error"
+    return result["results"][0]["sentiment"]
