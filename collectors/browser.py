@@ -4,8 +4,8 @@ import asyncio
 import importlib
 import logging
 import os
-import sys
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse, urlsplit
 
 import httpx
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.security import validate_public_dns, validate_url_shape
-from .base import CollectorError, CollectorResult, EmptyResponseError, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError, is_blocked_content
+from app.proxy import SUPPORTED_PROXY_SCHEMES, proxy_label, resolve_proxy
+from .base import CollectorError, CollectorResult, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError, is_blocked_content
 from .http_client import ResponseTooLargeError, URLValidator
 
 if TYPE_CHECKING:
@@ -24,14 +26,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 BrowserFactory = Callable[..., Awaitable[Any]]
 _browser: CamoufoxClient | None = None
+_browser_lock = asyncio.Lock()
 stats = {"fallbacks": 0, "browser_launches": 0}
 
 
 def _camoufox_proxy(proxy: str | None) -> dict[str, str] | None:
     if not proxy:
         return None
-    parsed = urlsplit(proxy)
-    result = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+    try:
+        parsed = urlsplit(proxy)
+        host, port = parsed.hostname, parsed.port
+    except ValueError as error:
+        raise BrowserUnavailableError("Invalid proxy URL") from error
+    if parsed.scheme not in SUPPORTED_PROXY_SCHEMES or not host:
+        raise BrowserUnavailableError("Invalid or unsupported proxy URL")
+    if parsed.scheme in {"socks", "socks5"} and (parsed.username is not None or parsed.password is not None):
+        logger.warning("SOCKS proxy authentication may not be supported by the browser")
+    host = f"[{host}]" if ":" in host else host
+    result = {"server": f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")}
     if parsed.username is not None:
         result["username"] = unquote(parsed.username)
     if parsed.password is not None:
@@ -66,6 +78,8 @@ class CamoufoxClient:
         proxy: str | None = None,
         save_screenshots: bool = False,
         fingerprint_os: str | None = None,
+        startup_delay: float = 2.0,
+        max_reviews: int | None = None,
     ):
         if fingerprint_os not in {None, "linux", "windows", "macos"}:
             raise BrowserUnavailableError("BROWSER_OS must be linux, windows, macos or empty")
@@ -74,11 +88,15 @@ class CamoufoxClient:
         self.headless = headless
         self.save_screenshots = save_screenshots
         self.timeout = timeout
+        self.startup_delay = startup_delay
+        self.max_reviews = max_reviews if max_reviews is None or max_reviews >= 0 else None
         self.max_response_bytes = max_response_bytes
         self.url_validator = url_validator
-        self.proxy = proxy if proxy is not None else os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
+        self.proxy = resolve_proxy(proxy)
         self._factory = factory if factory is not None else _create_camoufox
         self._lock = asyncio.Lock()
+        self._dns_lock = asyncio.Lock()
+        self._dns_cache: OrderedDict[tuple[str, int], float] = OrderedDict()
         self._manager = None
         self._context: BrowserContext | None = None
         self._context_closed = False
@@ -115,12 +133,12 @@ class CamoufoxClient:
                 i_know_what_im_doing=True,
                 proxy=_camoufox_proxy(self.proxy),
                 geoip=bool(self.proxy),
-                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
             )
             self._context = await self._manager.__aenter__()
             self._context_closed = False
             self._context.on("close", self._on_context_closed)
-            await asyncio.sleep(2)
+            if self.startup_delay:
+                await asyncio.sleep(self.startup_delay)
             stats["browser_launches"] += 1
             logger.info("Camoufox started headless=%s", self.headless)
             return self._context
@@ -144,7 +162,22 @@ class CamoufoxClient:
             logger.warning("Browser debug snapshot stage=%s url=%s image=%s", stage, page.url, image)
         except Exception as error:
             logger.warning("Browser debug snapshot unavailable stage=%s url=%s error=%s", stage, page.url, error)
-        # endregion debug-point browser-navigation
+
+    async def _validate_subresource_dns(self, url: str) -> None:
+        """Short-lived bounded preflight cache; not a connection-level SSRF defense."""
+        parsed = urlparse(url)
+        key = (parsed.hostname.lower().rstrip("."), parsed.port or (443 if parsed.scheme == "https" else 80))
+        async with self._dns_lock:
+            now = time.monotonic()
+            expires = self._dns_cache.get(key, 0)
+            if expires > now:
+                self._dns_cache.move_to_end(key)
+                return
+            self._dns_cache.pop(key, None)
+            await self.url_validator(url)
+            self._dns_cache[key] = time.monotonic() + 30
+            while len(self._dns_cache) > 256:
+                self._dns_cache.popitem(last=False)
 
     async def _install_routes(self, page: Page, platform: Platform, start_url: str, failures: list[CollectorError]) -> None:
         navigations = 0
@@ -166,7 +199,10 @@ class CamoufoxClient:
                 if request.resource_type in {"media", "font"}:
                     await route.abort()
                     return
-                await self.url_validator(request.url)
+                if request.is_navigation_request():
+                    await self.url_validator(request.url)
+                else:
+                    await self._validate_subresource_dns(request.url)
             except (CollectorError, ValueError) as error:
                 if main_navigation:
                     failures.append(error if isinstance(error, CollectorError) else InvalidURLError("Invalid browser URL"))
@@ -199,17 +235,32 @@ class CamoufoxClient:
                     await self._install_routes(page, platform, url, failures)
                     try:
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+                    except (TimeoutError, PlaywrightTimeoutError) as error:
+                        if failures:
+                            raise failures[0] from error
+                        raise SourceHTTPError("Browser navigation timed out", status_code=504) from error
                     except Exception as error:
+                        if failures:
+                            raise failures[0] from error
                         await self._save_debug_snapshot(page, platform, "navigation-error")
+                        reason = " ".join(str(error).split())
+                        if self.proxy:
+                            parsed_proxy = urlsplit(self.proxy)
+                            reason = reason.replace(self.proxy, proxy_label(self.proxy))
+                            for secret in (parsed_proxy.username, parsed_proxy.password, unquote(parsed_proxy.username or ""), unquote(parsed_proxy.password or "")):
+                                if secret:
+                                    reason = reason.replace(secret, "[redacted]")
                         logger.error(
-                            "Browser navigation failed platform=%s url=%s error_type=%s reason=%s",
+                            "Browser navigation failed platform=%s url=%s proxy=%s error_type=%s reason=%s",
                             platform.value,
                             url,
+                            proxy_label(self.proxy),
                             type(error).__name__,
-                            " ".join(str(error).split()),
+                            reason,
                         )
-                        logger.debug("Browser navigation traceback", exc_info=True)
-                        raise BrowserNavigationError(f"Browser navigation failed: {' '.join(str(error).split())}") from error
+                        if not self.proxy:
+                            logger.debug("Browser navigation traceback", exc_info=True)
+                        raise BrowserNavigationError(f"Browser navigation failed: {reason}") from error
                     title = ""
                     title_reader = getattr(page, "title", None)
                     if title_reader is not None:
@@ -240,15 +291,19 @@ class CamoufoxClient:
                         from .sberzdorovie import _load_more_reviews, parse_sber_page
 
                         result, doctor_id, total = parse_sber_page(content)
-                        if all_reviews and doctor_id and len(result.reviews) < total:
+                        if all_reviews and doctor_id and len(result.reviews) < total and (self.max_reviews is None or len(result.reviews) < self.max_reviews):
                             requester = _BrowserRequests(self, page, platform)
-                            result.reviews.extend(await _load_more_reviews(requester, doctor_id, len(result.reviews), page.url))
+                            result.reviews.extend(await _load_more_reviews(requester, doctor_id, len(result.reviews), page.url, total, result.reviews, self.max_reviews))
                     else:
                         from .prodoctorov import parse_prodoctorov_page
 
                         result = parse_prodoctorov_page(content, all_reviews)
+                    if self.max_reviews is not None:
+                        result.reviews = result.reviews[:self.max_reviews]
                     logger.info("Camoufox collection platform=%s reviews=%s elapsed_ms=%.1f", platform.value, len(result.reviews), (time.perf_counter() - started) * 1000)
                     return result
+            except TimeoutError as error:
+                raise SourceHTTPError("Browser collection timed out", status_code=504) from error
             except CollectorError:
                 raise
             except asyncio.CancelledError:
@@ -285,6 +340,7 @@ class _BrowserRequests:
         headers = {key: value for key, value in (headers or {}).items() if key.lower() not in {"origin", "referer"} and not key.lower().startswith("sec-")}
         payload = await self.page.evaluate("""async ({url, headers, limit}) => {
             const response = await fetch(url, {headers, credentials: 'include', redirect: 'error'});
+            if (!response.body) return {status: response.status, content: ''};
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let size = 0, content = '';
@@ -308,23 +364,28 @@ class _BrowserRequests:
 
 async def collect_with_browser(url: str, platform: Platform, all_reviews: bool = False) -> CollectorResult:
     global _browser
-    if _browser is None:
-        mode = os.getenv("BROWSER_HEADLESS", "false").lower()
-        if mode not in {"true", "false", "virtual"}:
-            raise BrowserUnavailableError("BROWSER_HEADLESS must be true, false or virtual")
-        _browser = CamoufoxClient(
-            profile_dir=os.getenv("BROWSER_PROFILE_DIR", "data/browser"),
-            headless="virtual" if mode == "virtual" else mode == "true",
-            timeout=float(os.getenv("BROWSER_TIMEOUT_SECONDS", "60")),
-            save_screenshots=os.getenv("SAVE_SCREENSHOTS", "false").lower() == "true",
-            fingerprint_os=os.getenv("BROWSER_OS", "").strip().lower() or None,
-        )
-    stats["fallbacks"] += 1
-    return await _browser.collect(url, platform, all_reviews)
+    # Keep selection and use atomic with respect to shutdown, so a new
+    # persistent context cannot open while the previous profile is closing.
+    async with _browser_lock:
+        if _browser is None:
+            mode = os.getenv("BROWSER_HEADLESS", "false").lower()
+            if mode not in {"true", "false", "virtual"}:
+                raise BrowserUnavailableError("BROWSER_HEADLESS must be true, false or virtual")
+            _browser = CamoufoxClient(
+                profile_dir=os.getenv("BROWSER_PROFILE_DIR", "data/browser"),
+                headless="virtual" if mode == "virtual" else mode == "true",
+                timeout=float(os.getenv("BROWSER_TIMEOUT_SECONDS", "60")),
+                save_screenshots=os.getenv("SAVE_SCREENSHOTS", "false").lower() == "true",
+                fingerprint_os=os.getenv("BROWSER_OS", "").strip().lower() or None,
+                max_reviews=int(os.getenv("MAX_RESULT_REVIEWS", "200")),
+            )
+        stats["fallbacks"] += 1
+        return await _browser.collect(url, platform, all_reviews)
 
 
 async def close_browser() -> None:
     global _browser
-    browser, _browser = _browser, None
-    if browser is not None:
-        await browser.close()
+    async with _browser_lock:
+        browser, _browser = _browser, None
+        if browser is not None:
+            await browser.close()

@@ -34,9 +34,11 @@ async def test_rate_limiter_returns_retry_after():
 async def test_rate_limiter_prunes_stale_and_excess_buckets():
     now = [0.0]
     limiter = FixedWindowRateLimiter(2, 10, max_buckets=3, clock=lambda: now[0])
-    for idx in range(5):
+    for idx in range(3):
         assert (await limiter.check(f"ip:{idx}"))[0]
-    assert len(limiter._buckets) <= 3
+    for idx in range(3, 5):
+        assert not (await limiter.check(f"ip:{idx}"))[0]
+    assert len(limiter._buckets) == 3
     now[0] = 15.0
     assert (await limiter.check("ip:fresh"))[0]
     assert set(limiter._buckets.keys()) == {"ip:fresh"}
@@ -79,3 +81,51 @@ async def test_api_key_auth(monkeypatch):
         assert (await client.get("/api/v1/getReviews")).status_code == 401
         assert (await client.get("/api/v1/getReviews", headers={"X-API-Key": "test-key"})).status_code == 400
     main.API_AUTH_ENABLED = False
+
+
+def test_url_length_and_invalid_port_are_rejected():
+    for url in ("https://docdoc.ru/" + "a" * 3000, "https://docdoc.ru:bad/"):
+        with pytest.raises(InvalidURLError):
+            validate_url_shape(url, Platform.SBERZDOROVIE)
+
+
+@pytest.mark.asyncio
+async def test_limiter_retains_recently_used_bucket():
+    limiter = FixedWindowRateLimiter(1, 60, max_buckets=2)
+    await limiter.check("active")
+    await limiter.check("idle")
+    assert not (await limiter.check("active"))[0]
+    assert not (await limiter.check("new"))[0]
+    assert not (await limiter.check("active"))[0]
+    assert "idle" in limiter._buckets
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_rate_limit_cannot_be_reset_by_changing_api_key(monkeypatch):
+    import main
+    monkeypatch.setattr(main, "API_AUTH_ENABLED", False)
+    main.app.state.rate_limiter = FixedWindowRateLimiter(1, 60)
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/metrics", headers={"X-API-Key": "one"})).status_code == 200
+        assert (await client.get("/metrics", headers={"X-API-Key": "two"})).status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_api_key_header_is_rejected_without_crashing(monkeypatch):
+    import main
+    monkeypatch.setattr(main, "API_AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "API_KEY", "secret")
+    main.app.state.rate_limiter = FixedWindowRateLimiter(100, 60)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        response = await client.get("/metrics", headers=[(b"x-api-key", b"\xff")])
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_missing_index_returns_controlled_error(monkeypatch, tmp_path):
+    import main
+    monkeypatch.setattr(main, "INDEX_FILE", tmp_path / "missing.html")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+        response = await client.get("/")
+    assert response.status_code == 500 and response.json() == {"error": "index_missing"}

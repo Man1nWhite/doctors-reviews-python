@@ -78,7 +78,7 @@ async def test_requests_use_configured_proxy(monkeypatch, source):
                 await client.get("https://docdoc.ru/doctor/a")
 
     assert request_lines == ["CONNECT docdoc.ru:443 HTTP/1.1"]
-    assert error.value.status_code == 504
+    assert error.value.status_code == 502
 
 
 @pytest.mark.asyncio
@@ -286,7 +286,7 @@ async def test_network_retries_and_timeout_mapping(monkeypatch, mock_client, err
         else:
             with pytest.raises(SourceHTTPError) as error:
                 await client.get("https://docdoc.ru/doctor/a")
-            assert error.value.status_code == 504
+            assert error.value.status_code == (504 if issubclass(error_type, httpx.TimeoutException) else 502)
 
     assert calls == validator.await_count == 3
     assert [call.args[0] for call in sleep.await_args_list] == [0.2, 0.4]
@@ -313,7 +313,8 @@ async def test_owned_client_is_closed_after_success_or_error(monkeypatch, blocke
 
     def factory(**kwargs):
         transport = httpx.MockTransport(lambda request: httpx.Response(403 if blocked else 200, text="Response"))
-        created.append(real_client(transport=transport, **kwargs))
+        kwargs["transport"] = transport
+        created.append(real_client(**kwargs))
         return created[-1]
 
     monkeypatch.setattr(httpx, "AsyncClient", factory)
@@ -328,3 +329,13 @@ async def test_owned_client_is_closed_after_success_or_error(monkeypatch, blocke
     assert created[0].is_closed
     assert created[0].follow_redirects is False
     assert created[0].timeout.read == 7
+
+
+@pytest.mark.asyncio
+async def test_invalid_upstream_url_exception_is_controlled(mock_client):
+    def handler(request):
+        raise httpx.InvalidURL("bad URL")
+    async with HTTPClient(("docdoc.ru",), client=mock_client(handler), url_validator=AsyncMock()) as client:
+        with pytest.raises(SourceHTTPError) as error:
+            await client.get("https://docdoc.ru/doctor/a")
+    assert error.value.status_code == 502

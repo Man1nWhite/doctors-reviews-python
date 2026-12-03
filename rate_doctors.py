@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -144,7 +146,7 @@ TOP3_NOTES = {
             "В старых отзывах СберЗдоровья (2017–2023) устойчивые 5.0, включая прямой положительный отзыв о коррекции колебаний сахара; на ПроДокторов также есть положительный отзыв без числовой оценки (`unrated=true`).",
         ],
         "risks": [
-            "Ключевой риск: средний балл 3.50 из 12 уникальных оценённых отзывов проходит границу E=1 буквально на пороге, а на самом ПроДокторов рейтинг врача — 2.6 (из 11 заявленных отзывов в выдачу попали только 2).",
+            "Средний опубликованных оценок: {verified_avg_rating_5:.2f} из {verified_count} пригодных отзывов; текущий критерий E={E}. Рейтинг площадки и состав выгрузки могут отличаться.",
             "Свежие отзывы 2024–2025 годов резко контрастируют со старыми: два отзыва 1.0 на СберЗдоровье (включая жалобу пациента с диабетом на 2,5-часовое ожидание и категоричную коммуникацию по инсулину) и среднее 2.50 по 4 отзывам о враче на Яндексе.",
             "В дополнительном отзыве на клинику на Яндексе (`yandex_clinic`, 2.0, в балл врача не включён) пациентка прямо жалуется, что на приёме у Огневой не обсудили текущий вес, не назначили анализы и отправили к диетологу.",
             "Единственный профильный курс по школам ожирения и диабета датирован 2009 годом; более свежих адресных программ по ожирению/ГПП-1 на странице не указано.",
@@ -154,7 +156,7 @@ TOP3_NOTES = {
             "Какой стандартный план первичного обследования при наборе веса и подозрении на инсулинорезистентность?",
             "Сколько длится первичный приём и как организован разбор дневника питания и гликемии?",
         ],
-        "verdict": "Входит в топ-3 за счёт максимальных баллов за академическую школу и 19-летний стаж (A2 B2 C2 F2), но по отзывам пациентов заметно уступает Ермаковой, Джатиевой и идущей четвёртой Севостьяненко (7.5/10 при среднем 5.00). Требует осторожной очной проверки стиля коммуникации.",
+        "verdict": "В текущем сравнении: {rank}-е место и {score_10:.1f}/10; академические критерии A={A}, B={B}, C={C}, F={F}, стаж {experience_years} лет. Отзывы требуют внимательной проверки их содержания и стиля коммуникации на очном приёме.",
     },
     "sevostyanenko_elizaveta": {
         "headline": "Современный доказательный фокус на снижении веса и 7 отзывов 5.0 при малом стаже",
@@ -217,7 +219,7 @@ EXTRA_NOTES = {
             "Есть ли отдельный протокол ведения пациентов с ожирением и СПКЯ?",
             "Как организован скрининг поздних осложнений СД?",
         ],
-        "verdict": "Занимает 9-е место (5.0/10), выше Авраменко за счёт подтверждённой числовой оценки: по образованию и адресным курсам заметно сильнее середины рейтинга, но подтвердить практику по предиабету/ожирению пока нечем — один отзыв не по теме.",
+        "verdict": "Занимает {rank}-е место ({score_10:.1f}/10): по образованию и адресным курсам заметно сильнее середины рейтинга, но подтвердить практику по предиабету/ожирению пока нечем — один отзыв не по теме.",
     },
     "anohina_liliya": {
         "headline": "Свежие положительные отзывы, но образование не опубликовано",
@@ -230,14 +232,14 @@ EXTRA_NOTES = {
             "Образование и повышение квалификации на найденных публичных страницах не опубликованы — это единственный профиль в сравнении с пустым блоком «Где учились».",
             "Нет профильных курсов по ожирению/преддиабету/СД2, нет ординатуры в профильном центре и академических сигналов.",
             "Отзывы общего характера, без упоминаний веса или гликемии; числовая оценка на сайте клиники отсутствует (условно 5.0, `rating_assumed=true`).",
-            "Все отзывы приходят из внешнего слоя, поэтому критерий E ограничен 1 баллом, а при равенстве итогового балла приоритет отдаётся врачам с реальными числовыми оценками.",
+            "Критерий E равен 0: все три отзыва имеют условную, а не опубликованную числовую оценку; при равенстве итогового балла приоритет отдаётся врачам с реальными числовыми оценками.",
         ],
         "questions": [
             "Где и когда получено базовое образование и ординатура по эндокринологии?",
             "Есть ли дополнительная подготовка по ожирению, преддиабету или СД 2 типа?",
             "Какой алгоритм обследования при наборе веса?",
         ],
-        "verdict": "Нижняя группа сравнения (1.7/10) именно из-за отсутствия опубликованного образования и числовых оценок отзывов: оценка отражает нехватку данных, а не уровень врача. Для осознанного выбора нужны документы об образовании или профиль на площадке с образовательным блоком.",
+        "verdict": "Нижняя группа сравнения ({score_10:.1f}/10) именно из-за отсутствия опубликованного образования и числовых оценок отзывов: оценка отражает нехватку данных, а не уровень врача. Для осознанного выбора нужны документы об образовании или профиль на площадке с образовательным блоком.",
     },
     "avramenko_marina": {
         "headline": "Хорошая база Сеченовский + МОНИКИ и заявленная работа с СД/ожирением при 8 отзывах",
@@ -257,7 +259,7 @@ EXTRA_NOTES = {
             "Есть ли дополнительная подготовка по диетологии/ожирению?",
             "Можно ли увидеть отзыв на ПроДокторов и результаты лечения в динамике?",
         ],
-        "verdict": "Крепкая середина рейтинга (5.0/10): уровень образования и заявленная специализация по СД2/метаболическому синдрому подтверждают профиль, но лидерам она уступает из-за отсутствия адресных курсов и тематических отзывов с числовыми оценками.",
+        "verdict": "Результат в сравнении ({score_10:.1f}/10): уровень образования и заявленная специализация по СД2/метаболическому синдрому подтверждают профиль, но лидерам она уступает из-за отсутствия адресных курсов и тематических отзывов с числовыми оценками.",
     },
 }
 
@@ -337,9 +339,37 @@ def score_university(profile: dict) -> int:
     return result
 
 
+def _experience_years(profile: dict) -> int:
+    value = profile.get("experience_years", 0)
+    if isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _updated_year(value: Any) -> int:
+    if not isinstance(value, str):
+        return 0
+    text = value.strip()
+    if re.fullmatch(r"[0-9]{4}", text):
+        return int(text)
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).year
+    except ValueError:
+        pass
+    for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, pattern).year
+        except ValueError:
+            pass
+    return 0
+
+
 def score_experience(profile: dict) -> int:
-    years = int(profile.get("experience_years", 0))
-    updated_year = int(str(profile.get("page_updated", "0000"))[:4] or 0)
+    years = _experience_years(profile)
+    updated_year = _updated_year(profile.get("page_updated"))
     if years >= 15 and updated_year >= 2025:
         return 2
     if years >= 5:
@@ -354,16 +384,26 @@ def load_review_layers(output_dir: Path) -> dict[str, list[dict]]:
     def add(
         doctor_id: str,
         message: str,
-        rating_5: float,
+        rating_5: Any,
         layer: str,
         usable: bool,
         date: str = "",
         *,
         rating_assumed: bool = False,
+        scale: float = 1,
     ) -> None:
+        try:
+            if isinstance(rating_5, bool) or rating_5 is None:
+                raise ValueError("Rating missing")
+            number = float(rating_5) / scale
+            if not math.isfinite(number) or not 0 <= number <= 5:
+                raise ValueError("Invalid rating")
+        except (TypeError, ValueError, OverflowError):
+            number = 0.0
+            usable = False
         by_doctor.setdefault(doctor_id, []).append({
-            "message": message,
-            "rating_5": rating_5,
+            "message": str(message or ""),
+            "rating_5": number,
             "layer": layer,
             "usable": usable,
             "date": date,
@@ -377,8 +417,9 @@ def load_review_layers(output_dir: Path) -> dict[str, list[dict]]:
                 usable = not bool(review.get("unrated")) and not bool(review.get("duplicate_of"))
                 add(
                     record["doctor_id"], review.get("message", ""),
-                    float(review.get("rating", 0)) / 20, "main", usable,
-                    review.get("date", ""),
+                    review.get("rating"), "main", usable,
+                    review.get("date", ""), scale=20,
+                    rating_assumed=bool(review.get("rating_assumed")),
                 )
     doctu_path = output_dir / "doctu_reviews.json"
     if doctu_path.exists():
@@ -391,8 +432,8 @@ def load_review_layers(output_dir: Path) -> dict[str, list[dict]]:
                 )
                 add(
                     profile["doctor_id"], review.get("message", ""),
-                    float(review.get("rating_5", 0)), "doctu", usable,
-                    review.get("date", ""),
+                    review.get("rating_5"), "doctu", usable,
+                    review.get("date", ""), rating_assumed=bool(review.get("rating_assumed")),
                 )
     yandex_path = output_dir / "yandex_reviews.json"
     if yandex_path.exists():
@@ -405,8 +446,8 @@ def load_review_layers(output_dir: Path) -> dict[str, list[dict]]:
                 )
                 add(
                     profile["doctor_id"], review.get("message", ""),
-                    float(review.get("rating_5", 0)), "yandex", usable,
-                    review.get("date_beauty", ""),
+                    review.get("rating_5"), "yandex", usable,
+                    review.get("date_beauty", ""), rating_assumed=bool(review.get("rating_assumed")),
                 )
     extra_path = output_dir / "extra_doctor_reviews.json"
     if extra_path.exists():
@@ -415,7 +456,7 @@ def load_review_layers(output_dir: Path) -> dict[str, list[dict]]:
                 usable = not bool(review.get("unrated")) and not bool(review.get("duplicate_of"))
                 add(
                     profile["doctor_id"], review.get("message", ""),
-                    float(review.get("rating_5", 0)), "extra", usable,
+                    review.get("rating_5"), "extra", usable,
                     review.get("date", ""),
                     rating_assumed=bool(review.get("rating_assumed")),
                 )
@@ -529,7 +570,7 @@ def rate(profile: dict, reviews: list[dict]) -> dict[str, Any]:
         "base_university": base,
         "residency": residency,
         "focus_courses": focus_courses,
-        "experience_years": profile.get("experience_years", 0),
+        "experience_years": _experience_years(profile),
         "page_updated": profile.get("page_updated", ""),
         "rationale": profile.get("notes", ""),
         "source_urls": profile.get("source_urls", []),
@@ -561,7 +602,7 @@ def render_markdown(profiles: dict, ratings: list[dict]) -> str:
         "> не значит, что врач не работает с предиабетом. Решение о выборе врача принимается на приёме.",
         "",
         f"Фокус: **{profiles.get('focus', '')}**. Врачей в оценке: **{len(ratings)}** "
-        f"(из них **{len(NEW_DOCTOR_IDS)}** добавлены в сравнение отдельным слоем).",
+        f"(из них **{sum(row['doctor_id'] in NEW_DOCTOR_IDS for row in ratings)}** добавлены в сравнение отдельным слоем).",
         "",
         "## Методика",
         "",
@@ -575,7 +616,7 @@ def render_markdown(profiles: dict, ratings: list[dict]) -> str:
         "| C | Где учились | Профильный вуз/центр плюс ≥2 академических сигнала (отличие, к.м.н./аспирантура, ассоциации, проверенные документы, ≥4 курсов, топ-вуз + топ-ординатура) |",
         "| D | Тема в положительных отзывах | Тема звучит по границам слов минимум в 2 отзывах с оценкой ≥4 |",
         "| E | Отзывы | Средний ≥4.5 и ≥3 уникальных отзывов с опубликованной числовой оценкой; условные оценки исключены |",
-        "| F | Стаж/актуальность | Стаж ≥15 лет и страница обновлена в 2025–2026 |",
+        "| F | Стаж/актуальность | Стаж ≥15 лет и страница обновлена в 2025 году или позже |",
         "",
         "Источники отзывов: основной слой `reviews.json`, отзывы о враче с ДОКТУ и Яндекс.Медицины ",
         "(отзывы о клиниках, отзывы без числовой оценки `unrated=true` и межплатформенные дубли `duplicate_of` исключены из среднего), ",
@@ -584,19 +625,14 @@ def render_markdown(profiles: dict, ratings: list[dict]) -> str:
         "с пометкой `rating_assumed=true`; они остаются в справочном общем среднем, но не влияют на критерий E, критерий D или тай-брейки. ",
         "Для E учитываются только опубликованные числовые оценки; если такие отзывы есть только во внешних слоях, критерий E ограничен 1 баллом. ",
         "**Негативные отзывы по теме (оценка <3) не повышают D**; при двух и более из суммы вычитается 1 балл. ",
-        "В текущих данных штраф применён только к Тарасовой: три отзыва Яндекса с оценкой 1.0 предметно ",
-        "жалуются на резкую прибавку веса (+11 кг), повышенный сахар и пропуск диабетических осложнений. Яндекс отдаёт лишь первые 5 отзывов, ",
-        "поэтому его средний балл может смещать оценку — конфликтующие сигналы перечислены в обоснованиях.",
+        "Числовые показатели и штрафы рассчитываются по текущей выгрузке; ограниченная выборка отзывов может смещать результат.",
         "",
         "### Как читать результат",
         "",
-        f"Топ-3 по сумме баллов: **{top_names}** (все по 8.3/10), сразу за ними по 7.5/10 — **Севостьяненко** и **Тарасова**. ",
-        "У Ермаковой самое адресное обучение («Метаболические нарушения. Ожирение. Преддиабет») и идеальные 5.00; ",
-        "у Джатиевой лучший баланс школы НМИЦ, диетологии и 10 стабильных отзывов (4.90) с прямым преддиабетом. ",
-        "Огнева набирает 8.3 за счёт академической базы Сеченовского + ЭНЦ и 19-летнего стажа (A2 B2 C2 F2), но её отзывы пограничны (3.50, рейтинг ПроДокторов 2.6, свежий негатив 2024–2025). ",
-        "Если приоритет — живые отзывы именно о снижении веса, практическим №3 выступает Севостьяненко (7.5/10, 7 отзывов 5.00, минус только за 3-летний стаж); ",
-        "у Тарасовой сильнейшая формальная школа НМИЦ + к.м.н., но 7.5/10 после штрафа −1 за три тематические жалобы на Яндексе. ",
-        "Подробный разбор с цитатами, таймлайном образования и вопросами к врачу — в `output/top3_detail.md`.",
+        f"Топ-3 по сумме баллов: **{top_names}**. Актуальные баллы, оценки и штрафы приведены в таблице ниже.",
+        "Балл отражает доступные данные, а не клиническую квалификацию. Проверьте источники и содержание отзывов перед выбором.",
+        *[f"- **{row['doctor']}**: {row['score_10']:.1f}/10; пригодных отзывов {row['review_count']}, из них с опубликованной оценкой {row['review_count'] - row['assumed_reviews']}; стаж {row['experience_years']} лет." for row in ratings[:3]],
+        "Подробный разбор с цитатами, образованием и вопросами к врачу — в `output/top3_detail.md`.",
         "",
         "## Рейтинг",
         "",
@@ -709,7 +745,8 @@ def render_detail(
         "> **Не медицинская рекомендация.** Ниже — разбор открытых публичных данных и отзывов, ",
         "> а не оценка клинической компетентности. Отзывы субъективны: часть площадок отдаёт ",
         "> только первые 5 отзывов или не публикует числовую оценку, а отсутствие упоминаний темы ",
-        "> не означает, что врач с ней не работает.",
+        "> не означает, что врач с ней не работает. Авторские пояснения относятся к исходной выгрузке",
+        "> и могут устареть при изменении данных; актуальные числа указаны в разбивке.",
         "",
         intro,
         "",
@@ -721,6 +758,7 @@ def render_detail(
         profile = pmap[doctor_id]
         notes = notes_map.get(doctor_id, DEFAULT_TOP3_NOTES)
         c = row["components"]
+        note_context = {**row, **c, "total_doctors": len(ratings), "verified_count": row["review_count"] - row["assumed_reviews"]}
         assumed_note = (
             f", из них условных без числовой оценки: {row['assumed_reviews']}"
             if row.get("assumed_reviews")
@@ -736,7 +774,7 @@ def render_detail(
         lines += [
             f"## {index}. {row['doctor']} — {row['score_10']:.1f}/10",
             "",
-            f"*{notes['headline']}*",
+            f"*{notes['headline'].format_map(note_context)}*",
             "",
             f"Специальность: **{row['specialty']}** · стаж **{years} {_plural_years(years)}** · "
             f"страница обновлена **{row['page_updated']}** · {average_note} "
@@ -772,7 +810,7 @@ def render_detail(
         if not profile.get("courses") and not profile.get("practice_focus"):
             lines.append("- Отдельных тематических курсов на странице не указано.")
         lines += ["", "### Что говорят отзывы по теме", ""]
-        reviews = [item for item in by_doctor.get(doctor_id, []) if item["usable"]]
+        reviews = [item for item in by_doctor.get(doctor_id, []) if item["usable"] and not item.get("rating_assumed")]
         positives = [item for item in reviews if REVIEW_FOCUS.search(item["message"]) and item["rating_5"] >= 4]
         negatives = [item for item in reviews if REVIEW_FOCUS.search(item["message"]) and item["rating_5"] < 3]
         if positives:
@@ -782,7 +820,7 @@ def render_detail(
                     f"«{_quote(item['message'])}»"
                 )
         else:
-            lines.append("- Положительных отзывов с прямым упоминанием темы в выгрузке нет.")
+            lines.append("- Положительных отзывов с опубликованной числовой оценкой и прямым упоминанием темы в выгрузке нет.")
         if negatives:
             for item in negatives[:4]:
                 lines.append(
@@ -790,14 +828,14 @@ def render_detail(
                     f"«{_quote(item['message'])}»"
                 )
         else:
-            lines.append("- Негативных отзывов именно по теме в выгрузке нет.")
+            lines.append("- Негативных отзывов с опубликованной числовой оценкой именно по теме в выгрузке нет.")
         lines += ["", "### Сильные стороны", ""]
-        lines += [f"- {item}" for item in notes["strengths"]]
+        lines += [f"- {item.format_map(note_context)}" for item in notes["strengths"]]
         lines += ["", "### Риски и оговорки", ""]
-        lines += [f"- {item}" for item in notes["risks"]]
+        lines += [f"- {item.format_map(note_context)}" for item in notes["risks"]]
         lines += ["", "### Что уточнить на приёме", ""]
-        lines += [f"- {item}" for item in notes["questions"]]
-        lines += ["", "### Итог", "", notes["verdict"], "", "Источники:"]
+        lines += [f"- {item.format_map(note_context)}" for item in notes["questions"]]
+        lines += ["", "### Итог", "", notes["verdict"].format_map(note_context), "", "Источники:"]
         lines += [f"- {url}" for url in profile.get("source_urls", [])]
         lines += ["", "---", ""]
     lines += closing + [""]
@@ -848,7 +886,7 @@ def main(argv: list[str] | None = None) -> int:
                 "Порядок по уточнённой методике (поиск темы по границам слов, исключение "
                 "неоценённых/дублирующихся записей, соответствие критерия C правилу топ-школы): **"
                 + " → ".join(row["doctor"].split()[0] for row in ratings[:3])
-                + "** (все по 8.3/10; следом с 7.5/10 идут **Севостьяненко** со средним 5.00 и **Тарасова** после штрафа −1)."
+                + "**. Сравнение с остальными врачами, включая Севостьяненко и Тарасову, приведено в общей таблице рейтинга."
             ),
             closing=[
                 "Связанные файлы: `output/doctor_ratings.md`, `output/doctor_ratings.csv`, ",

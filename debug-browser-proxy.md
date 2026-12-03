@@ -21,3 +21,10 @@ Camoufox/Playwright fails during `page.goto` with `Page.goto: <unknown error>` w
 - `LeakWarning` is emitted before navigation and is incidental; it recommends `geoip=True`.
 - After logging change, ERROR output is one line per navigation failure; traceback is no longer printed at INFO level.
 - Tests: `venv\\Scripts\\python.exe -m pytest tests/test_browser.py tests/test_http_client.py -q` → 80 passed.
+
+## Further investigation
+
+- The proxy formatter now handles omitted ports and IPv6 literals, but this does not prove that CONNECT or HTTPS navigation works with any particular proxy.
+- The installed Camoufox wrapper performs an additional public-IP lookup through the configured proxy when `geoip=True`, before navigation. Startup therefore also depends on proxy support and reachability of its IP-discovery service.
+- Reproduction remains blocked here: Docker is unavailable, the fingerprint assets could not be downloaded in this network-restricted environment, and no working proxy was supplied. The issue remains open.
+- To investigate in an authorized deployment, use a disposable non-production proxy, verify CONNECT to an HTTPS destination independently, then compare browser behavior with and without the proxy. Do not log proxy credentials or paste them into issue reports.

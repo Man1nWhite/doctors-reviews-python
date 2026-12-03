@@ -5,6 +5,7 @@
 !requirements.txt
 !docker/
 !docker/fetch_camoufox.py
+!docker/entrypoint.py
 !.env.example
 !main.py
 !sentiment_service.py

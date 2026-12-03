@@ -2,8 +2,9 @@ import asyncio
 import secrets
 import logging
 import os
-import sys
 import time
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
 from contextlib import asynccontextmanager
 
 import fastapi
@@ -18,7 +19,9 @@ from app.limiter import FixedWindowRateLimiter
 from app import security
 from collectors.base import CollectorError, InvalidURLError, Platform, SourceBlockedError
 from collectors.browser import close_browser, collect_with_browser, stats as browser_stats
-from sentiment_service import check_batch_reviews_sentiment, check_review_sentiment
+from collectors.prodoctorov import reviews_url
+import sentiment_service
+from sentiment_service import check_batch_reviews_sentiment, check_review_sentiment, close_sentiment_client
 
 
 load_dotenv()
@@ -27,12 +30,10 @@ WARMUP_CHECKS = (
     (Platform.SBERZDOROVIE, os.getenv("TEST_URL", "https://ekb.docdoc.ru/doctor/Mozgalina_Irina")),
     (Platform.PRODOCTOROV, os.getenv("PRODOCTOROV_TEST_URL", "https://prodoctorov.ru/ekaterinburg/vrach/248920-shakirov/")),
 )
-AI_API_URL = os.getenv("AI_API_URL")
-AI_API_KEY = os.getenv("AI_API_KEY")
-AI_MODEL = os.getenv("AI_MODEL")
 API_AUTH_ENABLED = os.getenv("API_AUTH_ENABLED", "false").lower() in {"1", "true", "yes"}
 API_KEY = os.getenv("API_KEY", "")
 SENTIMENT_MAX_BODY_BYTES = int(os.getenv("SENTIMENT_MAX_BODY_BYTES", "1048576"))
+MAX_SENTIMENT_BATCH = int(os.getenv("MAX_SENTIMENT_BATCH", "100"))
 CACHE_TTL = float(os.getenv("CACHE_TTL_SECONDS", "900"))
 CACHE_STALE_TTL = float(os.getenv("CACHE_STALE_TTL_SECONDS", "86400"))
 BLOCKED_CACHE_TTL = float(os.getenv("BLOCKED_CACHE_TTL_SECONDS", "30"))
@@ -42,16 +43,16 @@ RATE_LIMIT = int(os.getenv("RATE_LIMIT", "30"))
 RATE_WINDOW = float(os.getenv("RATE_WINDOW_SECONDS", "60"))
 MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT_COLLECTIONS", "10"))
 CORS_ORIGINS = [item.strip() for item in os.getenv("CORS_ORIGINS", "").split(",") if item.strip()]
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler("app.log", encoding="utf-8")])
+log_handlers = [logging.StreamHandler()]
+if os.getenv("LOG_FILE"):
+    log_handlers.append(RotatingFileHandler(os.environ["LOG_FILE"], maxBytes=10_000_000, backupCount=3, encoding="utf-8"))
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=log_handlers)
 logger = logging.getLogger(__name__)
-metrics = {"requests": 0, "cache_hits": 0, "stale_cache_hits": 0, "coalesced_requests": 0, "fallbacks": 0, "errors": 0}
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "index.html"
+FAVICON_FILE = BASE_DIR / "favicon.ico"
+metrics = {"requests": 0, "cache_hits": 0, "stale_cache_hits": 0, "coalesced_requests": 0, "errors": 0}
 
-
-def _int_env(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
 
 
 async def warmup_sources() -> None:
@@ -103,7 +104,10 @@ async def lifespan(app: fastapi.FastAPI):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         app.state.collections.clear()
-        await close_browser()
+        try:
+            await close_browser()
+        finally:
+            await close_sentiment_client()
 
 
 app = fastapi.FastAPI(lifespan=lifespan)
@@ -117,10 +121,11 @@ async def security_middleware(request: Request, call_next):
         if API_AUTH_ENABLED and not API_KEY:
             return JSONResponse(status_code=500, content={"error": "server_configuration_error"})
         supplied = request.headers.get("X-API-Key", "")
-        if API_AUTH_ENABLED and (not supplied or not secrets.compare_digest(supplied, API_KEY)):
+        if API_AUTH_ENABLED and (not supplied or not secrets.compare_digest(supplied.encode("utf-8"), API_KEY.encode("utf-8"))):
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
         client = request.client.host if request.client else "unknown"
-        allowed, retry = await request.app.state.rate_limiter.check(f"{client}:{supplied}")
+        rate_identity = f"{client}:{supplied}" if API_AUTH_ENABLED else client
+        allowed, retry = await request.app.state.rate_limiter.check(rate_identity)
         if not allowed:
             return JSONResponse(status_code=429, headers={"Retry-After": str(max(1, int(retry + 0.999)))}, content={"error": "rate_limited"})
     metrics["requests"] += 1
@@ -129,13 +134,15 @@ async def security_middleware(request: Request, call_next):
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    with open("index.html", encoding="utf-8") as file:
-        return HTMLResponse(file.read())
+    try:
+        return HTMLResponse(INDEX_FILE.read_text(encoding="utf-8"))
+    except OSError:
+        return JSONResponse(status_code=500, content={"error": "index_missing"})
 
 
 @app.get("/favicon.ico")
 async def favicon():
-    return FileResponse("favicon.ico")
+    return FileResponse(FAVICON_FILE)
 
 
 @app.get("/health")
@@ -150,8 +157,8 @@ async def get_metrics():
 
 def modify_url_for_platform(url: str, platform: Platform, all_reviews: bool = False) -> str:
     normalized = security.validate_url_shape(url, platform)
-    if platform == Platform.PRODOCTOROV and all_reviews and not normalized.rstrip("/").endswith("/otzivi"):
-        return normalized.rstrip("/") + "/otzivi"
+    if platform == Platform.PRODOCTOROV and all_reviews:
+        return reviews_url(normalized)
     return normalized
 
 
@@ -246,27 +253,52 @@ async def get_reviews(response: Response, url: str | None = None, platform: Plat
 
 @app.post("/api/v1/checkSentiment")
 async def sentiment_route(request: Request):
-    if request.headers.get("content-length") and int(request.headers["content-length"]) > SENTIMENT_MAX_BODY_BYTES:
-        return JSONResponse(status_code=413, content={"error": "request_too_large"})
-    try:
-        body = await request.body()
-        if len(body) > SENTIMENT_MAX_BODY_BYTES:
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            size = int(length)
+            if size < 0:
+                raise ValueError
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "invalid_content_length"})
+        if size > SENTIMENT_MAX_BODY_BYTES:
             return JSONResponse(status_code=413, content={"error": "request_too_large"})
-        data = await request.json()
-    except Exception:
-        return JSONResponse(status_code=400, content={"error": "invalid_json"})
-    if not AI_API_KEY or not AI_API_URL or not AI_MODEL:
-        return {"error": "sentiment_unavailable"}
-    if isinstance(data.get("reviews"), list):
-        return await check_batch_reviews_sentiment(data["reviews"])
-    if not data.get("review"):
-        return {"error": "review_missing"}
     try:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > SENTIMENT_MAX_BODY_BYTES:
+                return JSONResponse(status_code=413, content={"error": "request_too_large"})
+            body.extend(chunk)
+        import json
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+    if not isinstance(data, dict):
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+    if "reviews" in data:
+        reviews = data["reviews"]
+        if not isinstance(reviews, list) or any(not isinstance(item, dict) for item in reviews):
+            return JSONResponse(status_code=400, content={"error": "invalid_reviews"})
+        if len(reviews) > MAX_SENTIMENT_BATCH:
+            return JSONResponse(status_code=400, content={"error": "batch_too_large"})
+        if not reviews:
+            return {"results": []}
+    if not sentiment_service.AI_API_KEY or not sentiment_service.AI_API_URL or not sentiment_service.AI_MODEL:
+        return JSONResponse(status_code=503, content={"error": "sentiment_unavailable"})
+    if "reviews" not in data and (not isinstance(data.get("review"), str) or not data["review"].strip()):
+        return JSONResponse(status_code=400, content={"error": "review_missing"})
+    try:
+        if "reviews" in data:
+            return await check_batch_reviews_sentiment(data["reviews"])
         return {"sentiment": await check_review_sentiment(data["review"])}
+    except sentiment_service.SentimentError as error:
+        metrics["errors"] += 1
+        return JSONResponse(status_code=error.status_code, content={"error": error.code})
     except Exception:
         metrics["errors"] += 1
-        return JSONResponse(status_code=500, content={"error": "sentiment_error"})
+        logger.exception("Unexpected sentiment failure")
+        return JSONResponse(status_code=502, content={"error": "ai_api_error"})
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", reload=False, port=9000)
+    uvicorn.run("main:app", host="0.0.0.0", reload=False, port=9000, proxy_headers=True, forwarded_allow_ips=os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1"))

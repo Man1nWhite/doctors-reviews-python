@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from collectors.base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, SourceHTTPError, normalize_rating, normalize_url
+from collectors.base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, SourceHTTPError, normalize_rating, normalize_review, normalize_url
 from collectors.http_client import HTTPClient
 from collectors.prodoctorov import ProdoctorovCollector
 from collectors.sberzdorovie import SberZdorovieCollector
@@ -220,3 +220,64 @@ def test_sber_title_falls_back_to_seo_data(html_title, seo, expected):
     result, _, _ = parse_sber_page(content)
 
     assert result.title == expected
+
+
+@pytest.mark.parametrize("content", ["", "   "])
+def test_empty_html_raises_empty_response(content):
+    from collectors.base import EmptyResponseError
+    from collectors.sberzdorovie import parse_sber_page
+    from collectors.prodoctorov import parse_prodoctorov_page
+    for parser in (parse_sber_page, parse_prodoctorov_page):
+        with pytest.raises(EmptyResponseError):
+            parser(content)
+
+
+def test_prodoctorov_reviews_url_preserves_query():
+    from main import modify_url_for_platform
+    from collectors.prodoctorov import reviews_url
+    url = "https://prodoctorov.ru/moskva/vrach/123/?a=1"
+    expected = "https://prodoctorov.ru/moskva/vrach/123/otzivi?a=1"
+    assert modify_url_for_platform(url, Platform.PRODOCTOROV, True) == expected
+    assert reviews_url(expected) == expected
+
+
+@pytest.mark.asyncio
+async def test_sber_paginates_and_deduplicates(mock_client):
+    state = {"doctorPage": {"doctor": {"id": 42}}, "doctorReviews": {
+        "reviewsForSeo": [{"id": 1, "text": "First"}], "totalReviewCount": 4}}
+    payload = {"props": {"pageProps": {"preloadedState": state}}}
+    offsets = []
+    def handler(request):
+        if request.url.path == "/doctor/a":
+            return httpx.Response(200, text=f'<script id="__NEXT_DATA__">{json.dumps(payload)}</script>')
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        pages = {1: [{"id": 1, "text": "First"}, {"id": 2, "text": "Second"}],
+                 3: [{"id": 3, "text": "Third"}]}
+        return httpx.Response(200, json={"reviews": pages[offset]})
+    async with HTTPClient(("docdoc.ru",), client=mock_client(handler), url_validator=noop_validator) as client:
+        result = await SberZdorovieCollector(client).collect("https://docdoc.ru/doctor/a", all_reviews=True)
+    assert offsets == [1, 3]
+    assert [review.id for review in result.reviews] == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_sber_repeated_page_stops_with_error(mock_client):
+    from collectors.sberzdorovie import _load_more_reviews
+    transport = mock_client(lambda request: httpx.Response(200, json={"reviews": [{"id": 1, "text": "First"}]}))
+    async with HTTPClient(("docdoc.ru",), client=transport, url_validator=noop_validator) as client:
+        with pytest.raises(EmptyResponseError, match="no new reviews"):
+            await _load_more_reviews(client, 42, 1, "https://docdoc.ru/doctor/a", 100, [normalize_review({"id": 1, "text": "First"}, Platform.SBERZDOROVIE)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [0, 1])
+async def test_sber_does_not_fetch_more_when_initial_result_reaches_cap(mock_client, cap):
+    state = {"doctorPage": {"doctor": {"id": 42}}, "doctorReviews": {
+        "reviewsForSeo": [{"id": 1, "text": "First"}], "totalReviewCount": 1000}}
+    payload = {"props": {"pageProps": {"preloadedState": state}}}
+    handler = Mock(return_value=httpx.Response(200, text=f'<script id="__NEXT_DATA__">{json.dumps(payload)}</script>'))
+    async with HTTPClient(("docdoc.ru",), client=mock_client(handler), url_validator=noop_validator) as client:
+        result = await SberZdorovieCollector(client, max_reviews=cap).collect("https://docdoc.ru/doctor/a", all_reviews=True)
+    assert len(result.reviews) == cap
+    assert handler.call_count == 1
