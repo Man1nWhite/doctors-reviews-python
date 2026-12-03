@@ -22,24 +22,30 @@ Slowest tests are all `tests/test_browser.py` cases at **2.01–4.11 s each**, b
 
 ## Priority index
 
-| ID | Title | Severity | Files |
-|----|-------|----------|-------|
-| P0.1 | Proxy URL built by string concatenation → `:None` / broken IPv6 / scheme-less proxies | High (breaks proxying entirely) | `collectors/browser.py` |
-| P0.2 | `/api/v1/checkSentiment` returns HTTP 200 for errors and HTTP 500 on bad input | High | `main.py`, `sentiment_service.py` |
-| P0.3 | `/otzivi` appended after the query string | High (wrong URL sent upstream) | `main.py`, `collectors/prodoctorov.py` |
-| P0.4 | Browser timeout reported as `source_blocked` (503) instead of 504 | High (wrong status + poisons block cache) | `collectors/browser.py` |
-| P0.5 | Uncaught `lxml.etree.ParserError` on empty HTML | Medium | `collectors/sberzdorovie.py`, `collectors/prodoctorov.py` |
-| P0.6 | URL length limit not enforced in `validate_url_shape`; dead IP branch | Medium | `app/security.py`, `collectors/base.py` |
-| P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` |
-| P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` |
-| P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` |
-| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` |
-| P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` |
-| P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` |
-| P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request with unrendered placeholders | Low | `main.py`, `index.html` |
-| P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` |
-| P3.x | Test gaps + suite speedup | Medium | `tests/*` |
-| P4.x | Open debug doc, no CI/lint config | Low | repo root |
+| ID | Title | Severity | Files | Status |
+|----|-------|----------|-------|--------|
+| P0.1 | Proxy URL built by string concatenation → `:None` / broken IPv6 / scheme-less proxies | High (breaks proxying entirely) | `collectors/browser.py` | **done** |
+| P0.2 | `/api/v1/checkSentiment` returns HTTP 200 for errors and HTTP 500 on bad input | High | `main.py`, `sentiment_service.py` | open |
+| P0.3 | `/otzivi` appended after the query string | High (wrong URL upstream) | `main.py`, `collectors/prodoctorov.py` | **done** |
+| P0.4 | Browser timeout reported as `source_blocked` (503) instead of 504 | High (wrong status + poisons block cache) | `collectors/browser.py` | **done** |
+| P0.5 | Uncaught `lxml.etree.ParserError` on empty HTML | Medium | `collectors/sberzdorovie.py`, `collectors/prodoctorov.py` | **done** |
+| P0.6 | URL length limit not enforced in `validate_url_shape`; dead IP branch | Medium | `app/security.py`, `collectors/base.py` | **done** |
+| P0.7 | Rate-limiter FIFO eviction lets key-flooding evict active buckets | High (limit bypass) | `app/limiter.py` | **done** |
+| P0.8 | Reverse-proxy client IP handling is implicit and undocumented | High in Docker/LB deployments | `main.py`, `README.md` | open |
+| P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | open |
+| P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | open |
+| P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | open |
+| P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
+| P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | open |
+| P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | open |
+| P3.1 | Suite spends ~24 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | open |
+| P3.2 | Missing coverage for the paths above | Medium | `tests/*` | open |
+| P4.1 | `debug-browser-proxy.md` still `[OPEN]` | Low | repo root, `README.md` | open |
+| P4.2 | No CI, no lint config, README drift | Low | repo root | open |
+
+### Progress
+
+**Batch 1 landed** (P0.1, P0.3, P0.4, P0.5, P0.6, P0.7) — see the "Batch 1 implementation notes" section at the end of this document for exactly what changed, what was deliberately left out, and how it was verified. Suite after Batch 1: **212 passed, 1 skipped in 45.6s** (was 182 passed, 1 skipped in 43.6s; +30 new tests).
 
 ---
 
@@ -237,9 +243,9 @@ Import `etree` where needed. Leave the `__NEXT_DATA__` / review-card checks as t
 2. `await asyncio.sleep(2)` after `__aenter__` is a fixed settle delay: it costs 2 s on cold start and ~24 s across the suite.
 3. `_BrowserRequests.get` runs `response.body.getReader()` with no null check — a 204/304 or a `HEAD`-like response throws a `TypeError` inside `page.evaluate`, surfacing as a generic collection error.
 4. `close_browser()` and a concurrent `collect_with_browser()` can each construct/close `CamoufoxClient` against the same `profile_dir` (module-global `_browser` is not guarded).
-5. `import sys` and the `EmptyResponseError` import are unused; `# endregion debug-point browser-navigation` is an orphan (no matching `# region`).
+5. `# endregion debug-point browser-navigation` is an orphan comment (no matching `# region`). *The unused `import sys` / `EmptyResponseError` imports were already removed in Batch 1.*
 
-**Spec:** remove the flags; make the delay configurable (`startup_delay: float = 2.0`, env-driven, `0` in tests); in the JS add `if (!response.body) return {status: response.status, content: ''};`; guard instantiate/close with a module-level `asyncio.Lock`; delete the unused imports and the orphan comment.
+**Spec:** remove the flags; make the delay configurable (`startup_delay: float = 2.0`, env-driven, `0` in tests); in the JS add `if (!response.body) return {status: response.status, content: ''};`; guard instantiate/close with a module-level `asyncio.Lock`; delete the orphan comment.
 
 **Acceptance:** suite runtime drops to ~20 s; existing `test_browser.py` cases pass unchanged; new test asserts a 204 response yields an empty `httpx.Response` instead of an error.
 
@@ -387,3 +393,34 @@ PYTHONPATH=. python /tmp/probe.py
 # bad content-length   -> ValueError: invalid literal for int() with base 10: 'abc'  (500)
 ```
 `/tmp/probe.py` is a ~25-line script: `httpx.ASGITransport(app=main.app)` + `AsyncClient`, with `app.state.rate_limiter` / `cache` / `blocked_cache` set by hand so the lifespan (and its network warmup) is skipped. Note `import main` creates `app.log` in the CWD — that is P1.4 item 4.
+
+---
+
+## Batch 1 implementation notes
+
+Scope: P0.1, P0.3, P0.4, P0.5, P0.6, P0.7 (+30 tests). Suite: **212 passed, 1 skipped**.
+
+### What changed
+
+| Task | Change |
+|---|---|
+| P0.1 | `collectors/browser.py::_camoufox_proxy` now rejects a proxy without scheme/host (`BrowserUnavailableError`), rejects an invalid port, brackets IPv6 hosts, and omits `:port` when absent. `http://proxy.example` → `{"server": "http://proxy.example"}`, `http://[::1]:8080` → `{"server": "http://[::1]:8080"}`, `proxy.example:3128` → raises. |
+| P0.3 | New `collectors/prodoctorov.py::with_all_reviews(url)` (urlsplit/urlunsplit, idempotent, preserves the query string, drops the fragment). `main.modify_url_for_platform` and `ProdoctorovCollector.collect` both delegate to it; the collector now also stops stripping a trailing slash when `all_reviews=False`. |
+| P0.4 | `CamoufoxClient.collect` maps a deadline expiry to `SourceHTTPError(status_code=504, code="source_http_error")` before the generic handler, and the inner navigation handler re-raises `TimeoutError` so it cannot be mislabelled as `BrowserNavigationError`. Playwright's own `TimeoutError` (a different class) keeps its previous mapping. |
+| P0.5 | New `collectors/base.py::parse_html_document(content, source=...)` — empty/whitespace or unparsable markup → `EmptyResponseError`. Both `parse_sber_page` and `parse_prodoctorov_page` use it, so the collectors' existing `except EmptyResponseError → collect_with_browser` fallback now triggers instead of a raw `ParserError` escaping as `502 collection_error`. |
+| P0.6 | `collectors/base.py::normalize_url` is now the single implementation (with `MAX_URL_LENGTH = 2048`, `isinstance` guard, and a `ValueError` guard on `parsed.port`); `app.security.validate_url_shape` is a one-line delegation. Removed the duplicated rules and `SOURCE_CONFIGS` import; the unreachable IP branch is kept as documented defence in depth. |
+| P0.7 | `FixedWindowRateLimiter` uses `OrderedDict`, reads `clock()` **inside** the lock, and `move_to_end`s on every hit and on every denial; `_prune` still drops expired buckets first and then evicts from the oldest end. |
+| lint | Removed the three pre-existing `F401`s (`sys` in `main.py` and `collectors/browser.py`, `EmptyResponseError` in `collectors/browser.py`) so `ruff check --select F,E9` is clean. The orphan `# endregion` comment is left for P1.2. |
+
+### New tests
+
+- `tests/test_browser.py`: `_camoufox_proxy` matrix (7 shapes + 4 rejects); `TimeoutError` → 504 with the page closed; a real `asyncio.timeout` expiry (sleep patched) → 504.
+- `tests/test_collectors.py`: `with_all_reviews` matrix (5 shapes incl. query string + idempotence); collector keeps `?a=1` while adding `/otzivi`; `""`/`"   "`/`"\n\t "` → `EmptyResponseError` for both parsers; empty HTML falls back to the browser.
+- `tests/test_security.py`: length boundary (2048 accepted, 2049 rejected, non-str rejected); LRU regression — a blocked bucket survives key flooding (this test fails on the old FIFO implementation).
+- `tests/test_orchestration.py`: `modify_url_for_platform` with query strings, `all_reviews=False`, and the SberZdorovie no-op.
+
+### Deliberately not done here
+
+- **P0.8** (proxy-header trust) is unchanged: it needs a config/README decision (`TRUSTED_PROXY_IPS`), and changing `uvicorn.run` arguments without that decision would silently alter rate-limit keying.
+- The `blocked_cache` interaction with 504s: `main.py::_collect_and_cache` only caches a blocked result when `refresh` or `SourceBlockedError`, so a 504 is no longer stored as a CAPTCHA. Verified by reading; no code change needed.
+- Cache keys change for ProDoctorov `all_reviews` requests with query strings (they now contain `.../123/otzivi?a=1` instead of `...?a=1/otzivi`). Old entries are TTL-bounded, so no migration is required.
