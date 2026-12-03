@@ -11,6 +11,9 @@ from lxml import etree, html
 from pydantic import BaseModel, ConfigDict, Field
 
 
+MAX_URL_LENGTH = 2048
+
+
 class Platform(str, Enum):
     SBERZDOROVIE = "sberzdorovie"
     PRODOCTOROV = "prodoctorov"
@@ -150,23 +153,50 @@ def normalize_review(raw: dict[str, Any], source: Platform | str) -> Review:
 
 
 def normalize_url(url: str, platform: Platform) -> str:
-    if not isinstance(url, str) or len(url) > 2048:
+    """Single source of truth for URL shape validation.
+
+    app.security.validate_url_shape delegates here, so the API, the collectors and the
+    browser guard all enforce exactly the same rules (including the length limit).
+    """
+    if not isinstance(url, str) or len(url) > MAX_URL_LENGTH:
         raise InvalidURLError("URL is missing or too long")
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise InvalidURLError("URL must use http or https")
-    if parsed.port not in (None, 80, 443):
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise InvalidURLError("URL port is not allowed") from error
+    if port not in (None, 80, 443):
         raise InvalidURLError("URL port is not allowed")
     host = parsed.hostname.lower().rstrip(".")
     config = SOURCE_CONFIGS.get(platform)
     if not config or not any(host == domain or host.endswith("." + domain) for domain in config.domains):
         raise InvalidURLError("URL domain is not allowed for selected platform")
+    # Defence in depth: the allowlist above already rejects IP literals, so this only fires
+    # if a domain allowlist ever gains an address. Public DNS is validated separately by
+    # app.security.validate_public_dns (DNS rebinding), not here.
     try:
-        if not ipaddress.ip_address(host).is_global:
-            raise InvalidURLError("URL address is not public")
+        address = ipaddress.ip_address(host)
     except ValueError:
-        pass
+        return parsed._replace(fragment="").geturl()
+    if not address.is_global:
+        raise InvalidURLError("URL address is not public")
     return parsed._replace(fragment="").geturl()
+
+
+def parse_html_document(content: str, *, source: str):
+    """Parse an HTML document, turning empty/broken markup into EmptyResponseError.
+
+    lxml raises lxml.etree.ParserError for '' and '   ', which is not a CollectorError and
+    therefore escaped the collectors' EmptyResponseError -> browser fallback.
+    """
+    if not content or not content.strip():
+        raise EmptyResponseError(f"{source} page is empty")
+    try:
+        return html.fromstring(content)
+    except (etree.ParserError, ValueError) as error:
+        raise EmptyResponseError(f"{source} page is not valid HTML") from error
 
 
 def is_blocked_content(status_code: int, content: bytes | str) -> bool:

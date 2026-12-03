@@ -6,7 +6,7 @@ import socket
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlparse
 
-from collectors.base import InvalidURLError, Platform, SOURCE_CONFIGS
+from collectors.base import InvalidURLError, Platform, normalize_url
 
 Resolver = Callable[[str, int], Awaitable[list[tuple]]]
 
@@ -16,22 +16,8 @@ def _default_resolver(host: str, port: int) -> Awaitable[list[tuple]]:
 
 
 def validate_url_shape(url: str, platform: Platform) -> str:
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
-        raise InvalidURLError("URL is not allowed")
-    if parsed.port not in (None, 80, 443):
-        raise InvalidURLError("URL port is not allowed")
-    host = parsed.hostname.rstrip(".").lower()
-    config = SOURCE_CONFIGS[platform]
-    if not any(host == domain or host.endswith("." + domain) for domain in config.domains):
-        raise InvalidURLError("URL domain is not allowed")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return parsed._replace(fragment="").geturl()
-    if not address.is_global or address.is_private or address.is_loopback or address.is_link_local or address.is_multicast or address.is_reserved or address.is_unspecified:
-        raise InvalidURLError("URL address is not public")
-    return parsed._replace(fragment="").geturl()
+    """Kept as the public entry point; rules live in collectors.base.normalize_url."""
+    return normalize_url(url, platform)
 
 
 async def validate_public_dns(url: str, resolver: Resolver = _default_resolver) -> None:

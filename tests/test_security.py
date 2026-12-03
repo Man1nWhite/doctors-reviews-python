@@ -42,6 +42,33 @@ async def test_rate_limiter_prunes_stale_and_excess_buckets():
     assert set(limiter._buckets.keys()) == {"ip:fresh"}
 
 
+@pytest.mark.asyncio
+async def test_rate_limiter_keeps_a_blocked_bucket_when_other_keys_flood_in():
+    now = [0.0]
+    limiter = FixedWindowRateLimiter(1, 60, max_buckets=2, clock=lambda: now[0])
+
+    assert (await limiter.check("hot"))[0]
+    assert (await limiter.check("flood-1"))[0]
+    # The victim is now blocked; under FIFO its bucket was the oldest and fell out next.
+    assert not (await limiter.check("hot"))[0]
+    assert (await limiter.check("flood-2"))[0]
+    allowed, _ = await limiter.check("hot")
+    assert not allowed, "an active rate-limited bucket must not be evicted by key flooding"
+    assert len(limiter._buckets) <= 2
+
+
+def test_url_rejects_overlong_values():
+    with pytest.raises(InvalidURLError):
+        validate_url_shape("https://docdoc.ru/" + "a" * 3000, Platform.SBERZDOROVIE)
+    base = "https://docdoc.ru/"
+    assert len(validate_url_shape(base + "a" * (2048 - len(base)), Platform.SBERZDOROVIE)) == 2048
+    with pytest.raises(InvalidURLError):
+        validate_url_shape(base + "a" * (2049 - len(base)), Platform.SBERZDOROVIE)
+    assert validate_url_shape(base + "a" * 1000, Platform.SBERZDOROVIE).startswith(base)
+    with pytest.raises(InvalidURLError):
+        validate_url_shape(None, Platform.SBERZDOROVIE)
+
+
 def test_url_rejects_userinfo_and_ports():
     with pytest.raises(InvalidURLError):
         validate_url_shape("https://user:pass@docdoc.ru/doctor/a", Platform.SBERZDOROVIE)

@@ -1,10 +1,23 @@
 from __future__ import annotations
 
-from lxml import html
+from urllib.parse import urlsplit, urlunsplit
 
-from .base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, normalize_review
+from .base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, normalize_review, parse_html_document
 from .browser import collect_with_browser
 from .http_client import HTTPClient
+
+
+def with_all_reviews(url: str) -> str:
+    """Append /otzivi to the URL *path*, keeping the query string intact.
+
+    The naive `url.rstrip("/") + "/otzivi"` used to append the suffix after `?a=1`,
+    producing `.../123/?a=1/otzivi` and querying the wrong page.
+    """
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if not path.endswith("/otzivi"):
+        path = f"{path}/otzivi"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
 class ProdoctorovCollector:
@@ -14,9 +27,7 @@ class ProdoctorovCollector:
         self.http = http
 
     async def collect(self, url: str, all_reviews: bool = False) -> CollectorResult:
-        target = url.rstrip("/")
-        if all_reviews and not target.endswith("/otzivi"):
-            target += "/otzivi"
+        target = with_all_reviews(url) if all_reviews else url
         try:
             response = await self.http.get(target)
         except SourceBlockedError:
@@ -28,7 +39,7 @@ class ProdoctorovCollector:
 
 
 def parse_prodoctorov_page(content: str, all_reviews: bool = False) -> CollectorResult:
-    document = html.fromstring(content)
+    document = parse_html_document(content, source="Prodoctorov")
     cards = document.xpath('//*[contains(concat(" ", normalize-space(@class), " "), " b-review-card ")]')
     if not cards:
         raise EmptyResponseError("Prodoctorov review cards are missing")

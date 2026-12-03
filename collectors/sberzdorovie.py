@@ -3,9 +3,7 @@ from __future__ import annotations
 import json
 from urllib.parse import urlencode, urlparse
 
-from lxml import html
-
-from .base import CollectorResult, EmptyResponseError, Platform, Review, SourceBlockedError, SourceHTTPError, normalize_review
+from .base import CollectorResult, EmptyResponseError, Platform, Review, SourceBlockedError, SourceHTTPError, normalize_review, parse_html_document
 from .browser import collect_with_browser
 from .http_client import HTTPClient
 
@@ -31,7 +29,7 @@ class SberZdorovieCollector:
 
 
 def parse_sber_page(content: str) -> tuple[CollectorResult, int | str | None, int]:
-    document = html.fromstring(content)
+    document = parse_html_document(content, source="SberZdorovie")
     scripts = document.xpath('//script[@id="__NEXT_DATA__"]/text()')
     if not scripts:
         raise EmptyResponseError("SberZdorovie __NEXT_DATA__ is missing")

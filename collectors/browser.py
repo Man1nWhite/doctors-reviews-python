@@ -4,7 +4,6 @@ import asyncio
 import importlib
 import logging
 import os
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -15,7 +14,7 @@ from urllib.parse import unquote, urlparse, urlsplit
 import httpx
 
 from app.security import validate_public_dns, validate_url_shape
-from .base import CollectorError, CollectorResult, EmptyResponseError, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError, is_blocked_content
+from .base import CollectorError, CollectorResult, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError, is_blocked_content
 from .http_client import ResponseTooLargeError, URLValidator
 
 if TYPE_CHECKING:
@@ -31,7 +30,15 @@ def _camoufox_proxy(proxy: str | None) -> dict[str, str] | None:
     if not proxy:
         return None
     parsed = urlsplit(proxy)
-    result = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+    if not parsed.scheme or not parsed.hostname:
+        raise BrowserUnavailableError("Proxy URL must include a scheme and a host, e.g. http://proxy.example:8080")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise BrowserUnavailableError("Proxy URL has an invalid port") from error
+    # IPv6 literals lose their brackets when urlsplit normalises the host, so put them back.
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    result = {"server": f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")}
     if parsed.username is not None:
         result["username"] = unquote(parsed.username)
     if parsed.password is not None:
@@ -199,6 +206,10 @@ class CamoufoxClient:
                     await self._install_routes(page, platform, url, failures)
                     try:
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+                    except TimeoutError:
+                        # Our own budget (asyncio.timeout) expired mid-navigation: that is a gateway timeout,
+                        # not a navigation failure, so let the dedicated handler below map it.
+                        raise
                     except Exception as error:
                         await self._save_debug_snapshot(page, platform, "navigation-error")
                         logger.error(
@@ -253,6 +264,14 @@ class CamoufoxClient:
                 raise
             except asyncio.CancelledError:
                 raise
+            except TimeoutError as error:
+                logger.error(
+                    "Camoufox collection timed out platform=%s url=%s timeout_s=%s",
+                    platform.value,
+                    url,
+                    self.timeout,
+                )
+                raise SourceHTTPError(f"Browser collection timed out after {self.timeout}s", status_code=504) from error
             except Exception as error:
                 if failures:
                     raise failures[0] from error

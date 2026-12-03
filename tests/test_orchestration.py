@@ -54,6 +54,16 @@ def clock():
     return now
 
 
+def test_all_reviews_url_keeps_query_string():
+    assert main.modify_url_for_platform("https://prodoctorov.ru/moskva/vrach/123/?a=1", Platform.PRODOCTOROV, True) == (
+        "https://prodoctorov.ru/moskva/vrach/123/otzivi?a=1"
+    )
+    assert main.modify_url_for_platform("https://prodoctorov.ru/moskva/vrach/123/?a=1", Platform.PRODOCTOROV, False) == (
+        "https://prodoctorov.ru/moskva/vrach/123/?a=1"
+    )
+    assert main.modify_url_for_platform("https://docdoc.ru/doctor/a", Platform.SBERZDOROVIE, True) == "https://docdoc.ru/doctor/a"
+
+
 @pytest.mark.asyncio
 async def test_failed_browser_returns_source_error(collector):
     collector.side_effect = SourceBlockedError("Browser verification did not complete")

@@ -2,7 +2,6 @@ import asyncio
 import secrets
 import logging
 import os
-import sys
 import time
 from contextlib import asynccontextmanager
 
@@ -18,6 +17,7 @@ from app.limiter import FixedWindowRateLimiter
 from app import security
 from collectors.base import CollectorError, InvalidURLError, Platform, SourceBlockedError
 from collectors.browser import close_browser, collect_with_browser, stats as browser_stats
+from collectors.prodoctorov import with_all_reviews
 from sentiment_service import check_batch_reviews_sentiment, check_review_sentiment
 
 
@@ -150,8 +150,8 @@ async def get_metrics():
 
 def modify_url_for_platform(url: str, platform: Platform, all_reviews: bool = False) -> str:
     normalized = security.validate_url_shape(url, platform)
-    if platform == Platform.PRODOCTOROV and all_reviews and not normalized.rstrip("/").endswith("/otzivi"):
-        return normalized.rstrip("/") + "/otzivi"
+    if platform == Platform.PRODOCTOROV and all_reviews:
+        return with_all_reviews(normalized)
     return normalized
 
 

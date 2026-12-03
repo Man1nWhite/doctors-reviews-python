@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from collectors.base import InvalidURLError, Platform, SourceBlockedError, SourceHTTPError
-from collectors.browser import BrowserNavigationError, BrowserUnavailableError, CamoufoxClient, collect_with_browser
+from collectors.browser import BrowserNavigationError, BrowserUnavailableError, CamoufoxClient, _camoufox_proxy, collect_with_browser
 from collectors.http_client import ResponseTooLargeError
 
 
@@ -112,6 +112,65 @@ async def test_browser_proxy_credentials_are_split_for_camoufox(make_browser):
         "username": "user",
         "password": "p@ss",
     }
+    await client.close()
+
+
+@pytest.mark.parametrize(
+    ("proxy", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("http://proxy.example", {"server": "http://proxy.example"}),
+        ("http://proxy.example:8080", {"server": "http://proxy.example:8080"}),
+        ("http://[::1]:8080", {"server": "http://[::1]:8080"}),
+        ("http://[2001:db8::1]", {"server": "http://[2001:db8::1]"}),
+        (
+            "http://user:p%40ss@proxy.example:8080",
+            {"server": "http://proxy.example:8080", "username": "user", "password": "p@ss"},
+        ),
+        ("socks5://127.0.0.1:1080", {"server": "socks5://127.0.0.1:1080"}),
+    ],
+)
+def test_proxy_url_is_built_from_its_components(proxy, expected):
+    assert _camoufox_proxy(proxy) == expected
+
+
+@pytest.mark.parametrize("proxy", ["proxy.example:3128", "proxy.example", "http://", "http://proxy.example:notaport"])
+def test_invalid_proxy_url_is_rejected(proxy):
+    with pytest.raises(BrowserUnavailableError, match="Proxy URL"):
+        _camoufox_proxy(proxy)
+
+
+@pytest.mark.asyncio
+async def test_collection_timeout_is_gateway_timeout(make_browser):
+    page = FakePage(sber_html())
+    page.goto = AsyncMock(side_effect=TimeoutError())
+    client, _, _, _ = make_browser(page, timeout=5)
+    with pytest.raises(SourceHTTPError) as error:
+        await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    assert error.value.status_code == 504
+    assert not isinstance(error.value, SourceBlockedError)
+    page.close.assert_awaited_once()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_real_deadline_expiry_is_gateway_timeout(make_browser, monkeypatch):
+    async def no_sleep(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("collectors.browser.asyncio.sleep", no_sleep)
+    page = FakePage(sber_html())
+
+    async def hang(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    page.goto = hang
+    client, _, _, _ = make_browser(page, timeout=0.05)
+    with pytest.raises(SourceHTTPError) as error:
+        await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+    assert error.value.status_code == 504
+    page.close.assert_awaited_once()
     await client.close()
 
 

@@ -6,7 +6,7 @@ import pytest
 
 from collectors.base import CollectorResult, EmptyResponseError, Platform, SourceBlockedError, SourceHTTPError, normalize_rating, normalize_url
 from collectors.http_client import HTTPClient
-from collectors.prodoctorov import ProdoctorovCollector
+from collectors.prodoctorov import ProdoctorovCollector, parse_prodoctorov_page, with_all_reviews
 from collectors.sberzdorovie import SberZdorovieCollector
 from collectors.sberzdorovie import parse_sber_page
 
@@ -220,3 +220,54 @@ def test_sber_title_falls_back_to_seo_data(html_title, seo, expected):
     result, _, _ = parse_sber_page(content)
 
     assert result.title == expected
+
+
+@pytest.mark.parametrize(("haystack", "expected"), [
+    ("https://prodoctorov.ru/moskva/vrach/123/", "https://prodoctorov.ru/moskva/vrach/123/otzivi"),
+    ("https://prodoctorov.ru/moskva/vrach/123", "https://prodoctorov.ru/moskva/vrach/123/otzivi"),
+    ("https://prodoctorov.ru/moskva/vrach/123/?a=1", "https://prodoctorov.ru/moskva/vrach/123/otzivi?a=1"),
+    ("https://prodoctorov.ru/moskva/vrach/123/otzivi/", "https://prodoctorov.ru/moskva/vrach/123/otzivi"),
+    ("https://prodoctorov.ru/?a=1", "https://prodoctorov.ru/otzivi?a=1"),
+])
+def test_all_reviews_url_keeps_the_query_string(haystack, expected):
+    assert with_all_reviews(haystack) == expected
+
+
+@pytest.mark.asyncio
+async def test_prodoctorov_collect_keeps_query_string_when_adding_all_reviews(mock_client, monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, text='<div class="b-review-card"><div class="b-review-card__comment">ok</div></div>')
+
+    monkeypatch.setattr("collectors.prodoctorov.collect_with_browser", pytest.fail)
+    async with HTTPClient(("prodoctorov.ru",), client=mock_client(handler), url_validator=noop_validator) as client:
+        await ProdoctorovCollector(client).collect("https://prodoctorov.ru/moskva/vrach/123/?a=1", all_reviews=True)
+
+    assert seen == ["https://prodoctorov.ru/moskva/vrach/123/otzivi?a=1"]
+
+
+@pytest.mark.parametrize("parser", [parse_sber_page, parse_prodoctorov_page])
+@pytest.mark.parametrize("content", ["", "   ", "\n\t "])
+def test_empty_html_is_an_empty_response(parser, content):
+    with pytest.raises(EmptyResponseError):
+        parser(content)
+
+
+@pytest.mark.asyncio
+async def test_empty_html_falls_back_to_the_browser(mock_client, monkeypatch):
+    expected = CollectorResult(title="Doctor")
+    calls = []
+
+    async def fallback(url, platform, all_reviews):
+        calls.append((url, platform))
+        return expected
+
+    monkeypatch.setattr("collectors.prodoctorov.collect_with_browser", fallback)
+    transport = mock_client(lambda request: httpx.Response(200, text=""))
+    async with HTTPClient(("prodoctorov.ru",), client=transport, url_validator=noop_validator) as client:
+        result = await ProdoctorovCollector(client).collect("https://prodoctorov.ru/doctor/a")
+
+    assert result == expected
+    assert calls == [("https://prodoctorov.ru/doctor/a", Platform.PRODOCTOROV)]
