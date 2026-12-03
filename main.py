@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import fastapi
 import uvicorn
@@ -49,14 +50,34 @@ MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT_COLLECTIONS", "10"))
 CORS_ORIGINS = [item.strip() for item in os.getenv("CORS_ORIGINS", "").split(",") if item.strip()]
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler("app.log", encoding="utf-8")])
 logger = logging.getLogger(__name__)
-metrics = {"requests": 0, "cache_hits": 0, "stale_cache_hits": 0, "coalesced_requests": 0, "fallbacks": 0, "errors": 0}
+metrics = {"requests": 0, "cache_hits": 0, "stale_cache_hits": 0, "coalesced_requests": 0, "errors": 0}
+APP_DIR = Path(__file__).resolve().parent
+TRUSTED_PROXY_IPS_DEFAULT = "127.0.0.1"
 
 
-def _int_env(name: str, default: int) -> int:
+def _load_index_html() -> str | None:
     try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
+        return (APP_DIR / "index.html").read_text(encoding="utf-8")
+    except OSError:
+        logger.error("index.html is missing next to main.py; GET / will fail until it is restored")
+        return None
+
+
+def server_options() -> dict:
+    """Options for the built-in server.
+
+    Client IPs come from the peer address unless it is a trusted proxy. Uvicorn only rewrites
+    the client from X-Forwarded-For when the peer is in forwarded_allow_ips, so an untrusted
+    client cannot spoof its IP and dodge the rate limiter. Set TRUSTED_PROXY_IPS to the proxy
+    address(es) when the proxy is not on loopback, or to "" when there is no proxy at all.
+    """
+    return {
+        "host": "0.0.0.0",
+        "port": 9000,
+        "reload": False,
+        "proxy_headers": True,
+        "forwarded_allow_ips": os.getenv("TRUSTED_PROXY_IPS", TRUSTED_PROXY_IPS_DEFAULT),
+    }
 
 
 async def warmup_sources() -> None:
@@ -99,6 +120,7 @@ async def lifespan(app: fastapi.FastAPI):
     app.state.collections = {}
     app.state.semaphore = asyncio.Semaphore(MAX_CONCURRENT)
     app.state.rate_limiter = FixedWindowRateLimiter(RATE_LIMIT, RATE_WINDOW)
+    app.state.index_html = _load_index_html()
     try:
         await warmup_sources()
         yield
@@ -134,14 +156,15 @@ async def security_middleware(request: Request, call_next):
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index():
-    with open("index.html", encoding="utf-8") as file:
-        return HTMLResponse(file.read())
+async def index(request: Request):
+    if request.app.state.index_html is None:
+        return JSONResponse(status_code=500, content={"error": "index_missing"})
+    return HTMLResponse(request.app.state.index_html)
 
 
 @app.get("/favicon.ico")
 async def favicon():
-    return FileResponse("favicon.ico")
+    return FileResponse(APP_DIR / "favicon.ico")
 
 
 @app.get("/health")
@@ -319,4 +342,4 @@ async def _run_sentiment(call):
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", reload=False, port=9000)
+    uvicorn.run("main:app", **server_options())

@@ -6,8 +6,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from collectors.base import InvalidURLError, Platform, SourceBlockedError, SourceHTTPError
-from collectors.browser import BrowserNavigationError, BrowserUnavailableError, CamoufoxClient, _camoufox_proxy, collect_with_browser
+from collectors.base import CollectorResult, InvalidURLError, Platform, SourceBlockedError, SourceHTTPError
+from collectors.browser import (
+    BrowserNavigationError,
+    BrowserUnavailableError,
+    CamoufoxClient,
+    _BrowserRequests,
+    _camoufox_proxy,
+    close_browser,
+    collect_with_browser,
+)
 from collectors.http_client import ResponseTooLargeError
 
 
@@ -507,3 +515,63 @@ async def test_startup_delay_is_read_from_the_environment(make_browser, monkeypa
         monkeypatch.setattr("collectors.browser._browser", None)
 
     assert constructor.call_args.kwargs["startup_delay"] == 0.25
+
+
+@pytest.mark.asyncio
+async def test_chromium_only_flags_are_not_passed_to_camoufox(make_browser):
+    page = FakePage(sber_html())
+    client, _, _, factory = make_browser(page)
+
+    await client.collect(SBER_URL, Platform.SBERZDOROVIE)
+
+    assert "args" not in factory.call_args.kwargs
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_requests_handle_a_null_body_stream(make_browser):
+    page = FakePage(sber_html())
+    page.evaluate.return_value = {"status": 204, "content": ""}
+    client, _, _, _ = make_browser(page)
+
+    response = await _BrowserRequests(client, page, Platform.SBERZDOROVIE).get(
+        "https://docdoc.ru/doctors/moreReviews?offset=1"
+    )
+
+    assert response.status_code == 204
+    assert response.text == ""
+    assert "if (!response.body)" in page.evaluate.call_args.args[0]
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_and_collect_do_not_reuse_the_profile_dir_concurrently(make_browser, monkeypatch):
+    class StubBrowser:
+        def __init__(self):
+            self.collect = AsyncMock(return_value=CollectorResult(title="stub"))
+
+    page = FakePage(sber_html())
+    client, _, _, _ = make_browser(page)
+    close_started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_close():
+        close_started.set()
+        await release.wait()
+
+    client.close = slow_close
+    constructor = Mock(return_value=StubBrowser())
+    monkeypatch.setattr("collectors.browser._browser", client)
+    monkeypatch.setattr("collectors.browser.CamoufoxClient", constructor)
+
+    closing = asyncio.create_task(close_browser())
+    await asyncio.wait_for(close_started.wait(), 5)
+    collecting = asyncio.create_task(collect_with_browser(SBER_URL, Platform.SBERZDOROVIE))
+    await asyncio.sleep(0.01)
+    assert constructor.call_count == 0, "a new client must not start while the old one is still closing"
+
+    release.set()
+    await asyncio.wait_for(closing, 5)
+    result = await asyncio.wait_for(collecting, 5)
+
+    assert result.title == "stub"
+    assert constructor.call_count == 1

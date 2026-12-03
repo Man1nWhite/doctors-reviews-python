@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 BrowserFactory = Callable[..., Awaitable[Any]]
 _browser: CamoufoxClient | None = None
+# close() awaits the Camoufox teardown, so without this lock a concurrent collect could
+# spin up a second client against the same profile directory while the first is closing.
+_browser_lock = asyncio.Lock()
 stats = {"fallbacks": 0, "browser_launches": 0}
 
 
@@ -124,7 +127,6 @@ class CamoufoxClient:
                 i_know_what_im_doing=True,
                 proxy=_camoufox_proxy(self.proxy),
                 geoip=bool(self.proxy),
-                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
             )
             self._context = await self._manager.__aenter__()
             self._context_closed = False
@@ -155,7 +157,6 @@ class CamoufoxClient:
             logger.warning("Browser debug snapshot stage=%s url=%s image=%s", stage, page.url, image)
         except Exception as error:
             logger.warning("Browser debug snapshot unavailable stage=%s url=%s error=%s", stage, page.url, error)
-        # endregion debug-point browser-navigation
 
     async def _install_routes(self, page: Page, platform: Platform, start_url: str, failures: list[CollectorError]) -> None:
         navigations = 0
@@ -308,6 +309,7 @@ class _BrowserRequests:
         headers = {key: value for key, value in (headers or {}).items() if key.lower() not in {"origin", "referer"} and not key.lower().startswith("sec-")}
         payload = await self.page.evaluate("""async ({url, headers, limit}) => {
             const response = await fetch(url, {headers, credentials: 'include', redirect: 'error'});
+            if (!response.body) return {status: response.status, content: ''};
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let size = 0, content = '';
@@ -329,26 +331,33 @@ class _BrowserRequests:
         return httpx.Response(payload["status"], text=payload["content"], request=httpx.Request("GET", url))
 
 
+def _build_browser() -> CamoufoxClient:
+    mode = os.getenv("BROWSER_HEADLESS", "false").lower()
+    if mode not in {"true", "false", "virtual"}:
+        raise BrowserUnavailableError("BROWSER_HEADLESS must be true, false or virtual")
+    return CamoufoxClient(
+        profile_dir=os.getenv("BROWSER_PROFILE_DIR", "data/browser"),
+        headless="virtual" if mode == "virtual" else mode == "true",
+        timeout=float(os.getenv("BROWSER_TIMEOUT_SECONDS", "60")),
+        save_screenshots=os.getenv("SAVE_SCREENSHOTS", "false").lower() == "true",
+        fingerprint_os=os.getenv("BROWSER_OS", "").strip().lower() or None,
+        startup_delay=float(os.getenv("BROWSER_STARTUP_DELAY_SECONDS", "2")),
+    )
+
+
 async def collect_with_browser(url: str, platform: Platform, all_reviews: bool = False) -> CollectorResult:
     global _browser
-    if _browser is None:
-        mode = os.getenv("BROWSER_HEADLESS", "false").lower()
-        if mode not in {"true", "false", "virtual"}:
-            raise BrowserUnavailableError("BROWSER_HEADLESS must be true, false or virtual")
-        _browser = CamoufoxClient(
-            profile_dir=os.getenv("BROWSER_PROFILE_DIR", "data/browser"),
-            headless="virtual" if mode == "virtual" else mode == "true",
-            timeout=float(os.getenv("BROWSER_TIMEOUT_SECONDS", "60")),
-            save_screenshots=os.getenv("SAVE_SCREENSHOTS", "false").lower() == "true",
-            fingerprint_os=os.getenv("BROWSER_OS", "").strip().lower() or None,
-            startup_delay=float(os.getenv("BROWSER_STARTUP_DELAY_SECONDS", "2")),
-        )
+    async with _browser_lock:
+        if _browser is None:
+            _browser = _build_browser()
+        browser = _browser
     stats["fallbacks"] += 1
-    return await _browser.collect(url, platform, all_reviews)
+    return await browser.collect(url, platform, all_reviews)
 
 
 async def close_browser() -> None:
     global _browser
-    browser, _browser = _browser, None
-    if browser is not None:
-        await browser.close()
+    async with _browser_lock:
+        browser, _browser = _browser, None
+        if browser is not None:
+            await browser.close()
