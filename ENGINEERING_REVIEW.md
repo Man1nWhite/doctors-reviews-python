@@ -35,7 +35,7 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 | P1.1 | DNS lookup on every subresource, no cache | Medium (latency, breakage) | `collectors/browser.py` | **done** |
 | P1.2 | Firefox launched with Chromium flags; 2 s startup sleep; JS null-body crash | Medium | `collectors/browser.py` | **done** |
 | P1.3 | `AsyncOpenAI` has no timeout and is never closed; AI config read twice | Medium | `sentiment_service.py`, `main.py` | **done** |
-| P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | open |
+| P1.4 | Compose profile dir is ephemeral; port exposed on all interfaces; Xvfb always started; unbounded `app.log` | Medium | `docker-compose.yml`, `Dockerfile`, `main.py` | **done** (static verification) |
 | P1.5 | Dead code, misleading `fallbacks` metric, `index.html` re-read per request | Low | `main.py`, `index.html` | **done** |
 | P2.1 | `rate_doctors.py` renders a hardcoded verdict that contradicts the computed score | High (wrong user-facing output) | `rate_doctors.py`, `output/*.md` | **done** |
 | P3.1 | Suite spends ~44 s in one `asyncio.sleep(2)` | Medium | `tests/test_browser.py` | **done** |
@@ -55,7 +55,9 @@ Slowness came entirely from `CamoufoxClient._get_context()`, which ended with an
 
 **Batch 4 started** (P4.2): `pyproject.toml` (ruff + pytest config, `pytest.ini` retired) and a GitHub Actions job that lints and runs the offline suite.
 
-**Batch 5 landed** (P2.1): every number in the Russian notes is now a placeholder filled from the calculation, the stale artefacts were regenerated, and a regression suite compares the rendered markdown with `doctor_ratings.json`. Remaining: P1.4 (container/runtime hygiene — needs a Docker run to verify) and P4.1 (open debug doc — needs a real proxy run). Suite: **290 passed, 1 skipped in 1.7 s**.
+**Batch 5 landed** (P2.1): every number in the Russian notes is now a placeholder filled from the calculation, the stale artefacts were regenerated, and a regression suite compares the rendered markdown with `doctor_ratings.json`.
+
+**Batch 6 landed** (P1.4): loopback-only publishing, a persistent browser profile on a named volume, a testable Python entrypoint that starts Xvfb only when a display is needed, and stdout logging with opt-in rotation. **17 of 18 items are done**; only P4.1 remains. Suite: **319 passed, 1 skipped in 1.7 s**.
 
 ---
 
@@ -534,3 +536,25 @@ Scope: make the human-written conclusions in `rate_doctors.py` impossible to sta
 - Regeneration is idempotent (byte-identical output on a second run).
 - Every note in `TOP3_NOTES`/`EXTRA_NOTES` formats with known placeholders — including Севостьяненко and Тарасова, whose notes are currently not rendered (rank 4–5), so a typo there still fails.
 - `fill_note` raises on an unknown placeholder; assumed-rating quotes are tagged and numeric ones are not; the penalty sentence is derived from the ratings.
+
+---
+
+## Batch 6 implementation notes (P1.4)
+
+Scope: container/runtime hygiene. Verified **statically** — this environment has no Docker daemon, so `tests/test_deployment.py` asserts the configuration instead of running a container. **A `docker compose up --build` on a real host is still worth doing** before release.
+
+### What changed
+
+| Issue | Fix |
+|---|---|
+| `BROWSER_PROFILE_DIR=/tmp/…` was wiped on recreate while `./data` was mounted and unused | `/app/data/browser`, backed by a **named volume** `browser-profile`. Deliberately not a bind mount: Docker creates a named volume with the image's ownership, so the unprivileged `appuser` (uid 10001) can write it; a root-owned `./data` bind mount would make cookie persistence fail on the first start. README documents `docker compose exec web ls /app/data/browser` and the `chown` needed for the host-mounted `./screenshots` when `SAVE_SCREENSHOTS=true`. |
+| `ports: "9000:9000"` published on all interfaces while auth defaults to off | `${BIND_HOST:-127.0.0.1}:9000:9000`; README explains the loopback default and that exposing it needs `BIND_HOST=0.0.0.0` + `API_AUTH_ENABLED=true` (or a reverse proxy). |
+| `CMD sh -c "Xvfb … & sleep 1; exec python main.py"` always started Xvfb and always paid 1 s | `docker/entrypoint.py`: starts Xvfb only when `BROWSER_HEADLESS=false`, waits for the X11 socket (poll, 10 s cap) instead of sleeping, then `execvp`s the app. `true`/`virtual` start no X server. The script returns 1 with a clear message if the display never appears, 2 if no command is given. |
+| `FileHandler("app.log")` at import: unbounded in the container, created in the CWD during pytest | `main.log_handlers()`/`configure_logging()`: stdout/stderr by default; `LOG_FILE` opts into `RotatingFileHandler` (`LOG_MAX_BYTES`, `LOG_BACKUP_COUNT`); `LOG_LEVEL` added. Verified that `pytest` no longer creates `app.log`. |
+
+### New tests (24)
+
+- `tests/test_entrypoint.py` (11): the `BROWSER_HEADLESS` matrix (`None`/`false`/`FALSE` → Xvfb, `true`/`virtual`/whitespace → none), `DISPLAY` → socket-name mapping, socket polling and timeout, and `main()` behaviour (exec without Xvfb, start Xvfb then exec, fail fast when the display never appears, error on a missing command) with `Popen`/`execvp`/`wait_for_display` replaced by recorders.
+- `tests/test_deployment.py` (7): loopback publishing, persistent profile path, named volume (not a bind mount) and its declaration, `init: true`, entrypoint in the `CMD` with no `sleep 1`, no Chromium flags in the Dockerfile **or** in `collectors/browser.py`, and `docker/entrypoint.py` present in the `.dockerignore` allow-list.
+- `tests/test_app_surface.py` (+3): stdout-only logging by default, `RotatingFileHandler` with the configured sizes when `LOG_FILE` is set, blank `LOG_FILE` ignored, plus an end-to-end run of `docker/entrypoint.py` in headless mode.
+- The CI workflow installs `pyyaml` so the compose assertions run there too.

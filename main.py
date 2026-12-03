@@ -3,6 +3,7 @@ import json
 import secrets
 import logging
 import os
+from logging.handlers import RotatingFileHandler
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,7 +49,38 @@ RATE_LIMIT = int(os.getenv("RATE_LIMIT", "30"))
 RATE_WINDOW = float(os.getenv("RATE_WINDOW_SECONDS", "60"))
 MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT_COLLECTIONS", "10"))
 CORS_ORIGINS = [item.strip() for item in os.getenv("CORS_ORIGINS", "").split(",") if item.strip()]
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler("app.log", encoding="utf-8")])
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+
+
+def log_handlers() -> list[logging.Handler]:
+    """stdout/stderr by default (containers, systemd); a rotating file only if LOG_FILE is set.
+
+    The previous unconditional FileHandler("app.log") grew without bound inside the container
+    and created app.log in the working directory during pytest.
+    """
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    path = os.getenv("LOG_FILE", "").strip()
+    if path:
+        handlers.append(
+            RotatingFileHandler(
+                path,
+                maxBytes=int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024))),
+                backupCount=int(os.getenv("LOG_BACKUP_COUNT", "3")),
+                encoding="utf-8",
+            )
+        )
+    return handlers
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+        format=LOG_FORMAT,
+        handlers=log_handlers(),
+    )
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 metrics = {"requests": 0, "cache_hits": 0, "stale_cache_hits": 0, "coalesced_requests": 0, "errors": 0}
 APP_DIR = Path(__file__).resolve().parent

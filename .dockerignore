@@ -4,6 +4,7 @@
 !.dockerignore
 !requirements.txt
 !docker/
+!docker/entrypoint.py
 !docker/fetch_camoufox.py
 !.env.example
 !main.py

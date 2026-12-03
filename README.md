@@ -102,6 +102,9 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | `RATE_LIMIT`, `RATE_WINDOW_SECONDS` | `30`, `60` | Сколько запросов разрешено с одного IP и ключа за окно |
 | `DNS_CACHE_TTL_SECONDS` | `60` | Сколько секунд кэшировать успешную DNS-проверку адреса источника (защита от DNS rebinding) |
 | `DNS_CACHE_MAX_ENTRIES` | `1024` | Размер DNS-кэша |
+| `LOG_LEVEL` | `INFO` | Уровень логирования |
+| `LOG_FILE` | пусто | Пусто — лог в stdout/stderr (Docker/systemd). Если задан путь — добавляется ротация в файл |
+| `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` | `10485760`, `3` | Размер файла лога и число архивных копий при `LOG_FILE` |
 | `TRUSTED_PROXY_IPS` | `127.0.0.1` | Адреса доверенных прокси (через запятую); только от них принимается `X-Forwarded-For`. Пустое значение — не доверять никому |
 | `MAX_CONCURRENT_COLLECTIONS` | `10` | Сколько сборов выполняется одновременно |
 | `SENTIMENT_MAX_BODY_BYTES` | `1048576` | Максимальный размер тела запроса `checkSentiment` |
@@ -114,7 +117,7 @@ Cache::put($cacheKey, $response->json(), now()->addDays(7));
 | `HTTP_PROXY`, `HTTPS_PROXY` | пусто | Прокси для запросов к источникам и для браузера |
 | `TEST_URL`, `PRODOCTOROV_TEST_URL` | — | Тестовые страницы для `check_access.py` |
 
-В Docker `BROWSER_HEADLESS`, `BROWSER_OS` и `BROWSER_PROFILE_DIR` задаются в `docker-compose.yml`. По умолчанию используются headless и Linux-профиль; Xvfb также установлен для режима `virtual` или обычного окна.
+В Docker `BROWSER_HEADLESS`, `BROWSER_OS` и `BROWSER_PROFILE_DIR` задаются в `docker-compose.yml`. По умолчанию используются headless и Linux-профиль; профиль браузера лежит в `/app/data/browser`, поэтому cookies переживают пересоздание контейнера. Xvfb запускается только при `BROWSER_HEADLESS=false` — это делает `docker/entrypoint.py`, при `true` и `virtual` лишний X-сервер не стартует.
 
 Для анализа тональности используется OpenAI-compatible API. Можно указать любой провайдер с endpoint `chat/completions`: OpenRouter, OpenAI, Groq, Together, Ollama и другие.
 `AI_API_URL` должен быть base URL API, обычно с `/v1`; если указать полный URL `/chat/completions`, приложение автоматически удалит этот суффикс.
@@ -200,6 +203,10 @@ docker compose logs -f web
 ```
 
 API будет доступен локально на `http://127.0.0.1:9000`. Документация: `/docs`.
+
+По умолчанию compose публикует порт только на loopback (`${BIND_HOST:-127.0.0.1}:9000:9000`), потому что авторизация по умолчанию выключена. Для публикации наружу задайте `BIND_HOST=0.0.0.0` и включите `API_AUTH_ENABLED=true` (лучше — оставить порт на loopback и поставить перед ним Nginx, см. раздел про reverse proxy).
+
+Профиль браузера хранится в named volume `browser-profile` (`/app/data/browser`), поэтому cookies и антибот-состояние переживают `docker compose down` и пересборку. Посмотреть содержимое: `docker compose exec web ls /app/data/browser`. Каталог `./screenshots` монтируется с хоста; при `SAVE_SCREENSHOTS=true` он должен быть доступен пользователю uid 10001 (`sudo chown -R 10001:10001 ./screenshots`).
 
 Docker-образ уже содержит Camoufox и Xvfb, дополнительно ничего устанавливать не нужно. Проверить доступ к источникам:
 

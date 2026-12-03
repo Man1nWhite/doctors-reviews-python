@@ -9,15 +9,20 @@ services:
     init: true
     shm_size: "256mb"
     ports:
-      - "9000:9000"
+      # Loopback by default: the API is unauthenticated unless API_AUTH_ENABLED=true.
+      - "${BIND_HOST:-127.0.0.1}:9000:9000"
     volumes:
-      - ./data:/app/data
+      # Named volume, not a bind mount: Docker creates it with the image's ownership, so the
+      # unprivileged appuser (uid 10001) can actually write the browser profile. A bind mount
+      # of ./data would be root-owned and break cookie persistence on the first start.
+      - browser-profile:/app/data
       - ./screenshots:/app/screenshots
     env_file:
       - .env
     environment:
       - PYTHONUNBUFFERED=1
-      - BROWSER_PROFILE_DIR=/tmp/doctors-reviews-browser
+      # Persistent profile: cookies/anti-bot state must survive a container recreate.
+      - BROWSER_PROFILE_DIR=/app/data/browser
       - BROWSER_HEADLESS=true
       - BROWSER_OS=linux
     healthcheck:
@@ -26,3 +31,6 @@ services:
       timeout: 5s
       retries: 3
     restart: unless-stopped
+
+volumes:
+  browser-profile:

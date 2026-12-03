@@ -1,4 +1,9 @@
 import asyncio
+import logging
+import os
+import sys
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -129,3 +134,65 @@ async def test_forwarded_for_header_cannot_bypass_the_app_rate_limit(api_client)
     assert first.status_code == 400
     assert second.status_code == 429
     assert second.json() == {"error": "rate_limited"}
+
+
+def test_logging_writes_to_stdout_by_default(monkeypatch):
+    """Regression: an unconditional FileHandler("app.log") polluted the CWD during pytest."""
+    monkeypatch.delenv("LOG_FILE", raising=False)
+
+    handlers = main.log_handlers()
+
+    assert len(handlers) == 1
+    assert isinstance(handlers[0], logging.StreamHandler)
+    assert not isinstance(handlers[0], logging.FileHandler)
+
+
+def test_log_file_enables_a_rotating_handler(tmp_path, monkeypatch):
+    log_path = tmp_path / "app.log"
+    monkeypatch.setenv("LOG_FILE", str(log_path))
+    monkeypatch.setenv("LOG_MAX_BYTES", "1024")
+    monkeypatch.setenv("LOG_BACKUP_COUNT", "2")
+
+    handlers = main.log_handlers()
+    try:
+        assert len(handlers) == 2
+        assert isinstance(handlers[0], logging.StreamHandler)
+        rotating = handlers[1]
+        assert isinstance(rotating, RotatingFileHandler)
+        assert rotating.maxBytes == 1024
+        assert rotating.backupCount == 2
+        assert Path(rotating.baseFilename) == log_path
+    finally:
+        for handler in handlers:
+            handler.close()
+
+
+def test_log_file_is_ignored_when_blank(monkeypatch):
+    monkeypatch.setenv("LOG_FILE", "   ")
+
+    handlers = main.log_handlers()
+    try:
+        assert all(not isinstance(handler, logging.FileHandler) for handler in handlers)
+    finally:
+        for handler in handlers:
+            handler.close()
+
+
+def test_container_entrypoint_skips_xvfb_in_headless_mode():
+    import subprocess
+
+    env = {
+        **os.environ,
+        "BROWSER_HEADLESS": "true",
+        "PATH": os.environ.get("PATH", ""),
+    }
+    result = subprocess.run(
+        [sys.executable, "docker/entrypoint.py", sys.executable, "-c", "print('app-started')"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "app-started"
